@@ -19,7 +19,8 @@ import {
   Send,
   CheckCircle2,
   AlertCircle,
-  Eye
+  Eye,
+  MessageCircle
 } from 'lucide-react';
 import { api } from '../api.js';
 
@@ -49,6 +50,43 @@ function initials(name) {
     .slice(0, 2)
     .map((s) => s[0]?.toUpperCase() || '')
     .join('');
+}
+
+function ownerWhatsAppUrl(tenant) {
+  const digits = String(tenant?.owner_whatsapp_number || tenant?.owner_phone || '').replace(/\D/g, '');
+  if (!digits) return null;
+  const phone = digits.length === 10 ? `91${digits}` : digits;
+  return `https://wa.me/${phone}`;
+}
+
+function OwnerWhatsAppChatButton({ tenant, className = '' }) {
+  const waUrl = ownerWhatsAppUrl(tenant);
+  const label = tenant?.owner_whatsapp_number || tenant?.owner_phone;
+
+  if (!waUrl) {
+    return (
+      <button
+        type="button"
+        disabled
+        title="No owner WhatsApp number set"
+        className={`inline-flex items-center justify-center gap-1 text-xs px-2.5 py-1.5 rounded-lg border border-slate-200 text-slate-400 opacity-60 cursor-not-allowed ${className}`}
+      >
+        <MessageCircle className="w-3.5 h-3.5" /> Chat
+      </button>
+    );
+  }
+
+  return (
+    <a
+      href={waUrl}
+      target="_blank"
+      rel="noopener noreferrer"
+      title={`Chat with ${tenant.owner_name || tenant.gym_name} on WhatsApp (${label})`}
+      className={`inline-flex items-center justify-center gap-1 text-xs font-medium px-2.5 py-1.5 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 transition cursor-pointer ${className}`}
+    >
+      <MessageCircle className="w-3.5 h-3.5" /> Chat
+    </a>
+  );
 }
 
 export default function AdminDashboard({ user, onLogout, onUserUpdate }) {
@@ -710,7 +748,8 @@ export default function AdminDashboard({ user, onLogout, onUserUpdate }) {
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-2 pt-1">
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      <OwnerWhatsAppChatButton tenant={t} />
                       <button
                         onClick={() => openEditModal(t)}
                         className="inline-flex items-center justify-center gap-1 px-3 py-1.5 rounded-lg border border-slate-200 text-xs font-medium text-slate-700"
@@ -872,6 +911,7 @@ export default function AdminDashboard({ user, onLogout, onUserUpdate }) {
                               </span>
                             </td>
                             <td className="px-5 py-3.5 text-right space-x-1.5 whitespace-nowrap">
+                              <OwnerWhatsAppChatButton tenant={t} />
                               <button
                                 onClick={() => openEditModal(t)}
                                 className="inline-flex items-center gap-1 text-xs px-2.5 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-100 text-slate-700 cursor-pointer"
