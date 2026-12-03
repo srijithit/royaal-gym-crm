@@ -19,7 +19,12 @@ const {
   sendAndRecordTenantDailyReport,
   startDailyReportScheduler
 } = await import('./dailyReports.js');
-const { detectPaymentClaim, ingestChatMessage } = await import('./whatsapp.js');
+const {
+  detectPaymentClaim,
+  ingestChatMessage,
+  sendTenantMessage,
+  setSessionForTest
+} = await import('./whatsapp.js');
 const { addDays, getIstNow } = await import('./utils.js');
 
 let server;
@@ -907,4 +912,109 @@ test('Client WhatsApp payment chat detection, history, and tenant isolation', as
   const afterClearLogs = await req('/api/owner/logs', { token: ownerToken });
   assert.equal(afterClearLogs.status, 200);
   assert.equal(afterClearLogs.data.logs.length, 0);
+});
+
+test('WhatsApp Web rejects unregistered numbers instead of logging false-positive delivery', async () => {
+  const uniq = Date.now() + 2;
+  const adminLogin = await req('/api/auth/login', {
+    method: 'POST',
+    body: { email: 'admin@gymsaas.local', password: process.env.ADMIN_PASSWORD || 'Admin@123' }
+  });
+  assert.equal(adminLogin.status, 200);
+  const adminToken = adminLogin.data.token;
+
+  const createRes = await req('/api/admin/tenants', {
+    method: 'POST',
+    token: adminToken,
+    body: {
+      gymName: 'WA Lookup Gym',
+      ownerName: 'Vikram',
+      ownerPhone: '9791471277',
+      email: `walookup_${uniq}@test.local`,
+      password: 'Password123'
+    }
+  });
+  assert.equal(createRes.status, 201);
+  const tenantId = createRes.data.tenant.id;
+  createdTenantIds.push(tenantId);
+
+  const sentCalls = [];
+  let lookupMode = 'empty';
+  setSessionForTest(tenantId, {
+    status: 'connected',
+    phone: '918438489970',
+    sock: {
+      onWhatsApp: async (phone) => {
+        if (lookupMode === 'empty') return [];
+        if (lookupMode === 'false') return [{ exists: false, jid: `${phone}@s.whatsapp.net` }];
+        if (lookupMode === 'throw') throw new Error('usync timeout');
+        return [{ exists: true, jid: `${phone}@s.whatsapp.net` }];
+      },
+      sendMessage: async (jid, payload) => {
+        sentCalls.push({ jid, payload });
+        return { key: { id: `wa_test_${sentCalls.length}` } };
+      }
+    }
+  });
+
+  try {
+    lookupMode = 'empty';
+    const emptyRes = await sendTenantMessage({
+      tenantId,
+      recipientPhone: '919794171277',
+      messageType: 'daily_business_report',
+      text: 'Test report'
+    });
+    assert.equal(emptyRes.ok, false);
+    assert.match(emptyRes.error, /not registered on WhatsApp/i);
+    assert.equal(sentCalls.length, 0);
+
+    lookupMode = 'false';
+    const falseRes = await sendTenantMessage({
+      tenantId,
+      recipientPhone: '919794171277',
+      messageType: 'daily_business_report',
+      text: 'Test report'
+    });
+    assert.equal(falseRes.ok, false);
+    assert.match(falseRes.error, /not registered on WhatsApp/i);
+    assert.equal(sentCalls.length, 0);
+
+    db.prepare('UPDATE tenants SET owner_whatsapp_number = ? WHERE id = ?').run(
+      '919794171277',
+      tenantId
+    );
+    const failedReport = await sendAndRecordTenantDailyReport(tenantId, {
+      reportDate: getIstNow().dateStr,
+      metaConfigOverride: { accessToken: '', phoneNumberId: '', allowWaWebFallback: true }
+    });
+    assert.equal(failedReport.delivery.ok, false);
+    assert.equal(failedReport.report.status, 'failed');
+    assert.match(failedReport.report.error, /not registered on WhatsApp/i);
+    assert.equal(sentCalls.length, 0);
+
+    lookupMode = 'exists';
+    const okRes = await sendTenantMessage({
+      tenantId,
+      recipientPhone: '919791471277',
+      messageType: 'daily_business_report',
+      text: 'Test report'
+    });
+    assert.equal(okRes.ok, true);
+    assert.equal(sentCalls.length, 1);
+    assert.equal(sentCalls[0].jid, '919791471277@s.whatsapp.net');
+
+    lookupMode = 'throw';
+    const fallbackRes = await sendTenantMessage({
+      tenantId,
+      recipientPhone: '919791471277',
+      messageType: 'daily_business_report',
+      text: 'Test report fallback'
+    });
+    assert.equal(fallbackRes.ok, true);
+    assert.equal(sentCalls.length, 2);
+    assert.equal(sentCalls[1].jid, '919791471277@s.whatsapp.net');
+  } finally {
+    setSessionForTest(tenantId, null);
+  }
 });

@@ -406,13 +406,25 @@ export async function sendTenantMessage({
 
   try {
     let targetJid = `${cleanPhone}@s.whatsapp.net`;
+    let lookupResults = null;
     try {
-      const [check] = await mem.sock.onWhatsApp(cleanPhone);
-      if (check?.exists && check?.jid) {
-        targetJid = check.jid;
+      if (typeof mem.sock.onWhatsApp === 'function') {
+        lookupResults = await mem.sock.onWhatsApp(cleanPhone);
       }
     } catch {
-      // Fallback to standard JID if lookup fails
+      // Fallback to standard JID if lookup fails unexpectedly
+    }
+
+    if (Array.isArray(lookupResults)) {
+      const check = lookupResults[0];
+      if (!check?.exists) {
+        const err = `Phone number ${cleanPhone} is not registered on WhatsApp`;
+        logResult('failed', err);
+        return { ok: false, error: err };
+      }
+      if (check.jid) {
+        targetJid = check.jid;
+      }
     }
 
     const payload = hasImage
@@ -465,5 +477,14 @@ export function restoreSavedSessions() {
     } else {
       updateTenantWaDb(t.id, 'disconnected', null, null);
     }
+  }
+}
+
+export function setSessionForTest(tenantId, session) {
+  if (process.env.NODE_ENV !== 'test') return;
+  if (!session) {
+    sessions.delete(tenantId);
+  } else {
+    sessions.set(tenantId, session);
   }
 }
