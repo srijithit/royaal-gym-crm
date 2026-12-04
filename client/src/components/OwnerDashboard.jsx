@@ -3347,20 +3347,20 @@ export default function OwnerDashboard({ user, onLogout }) {
                 <label className="block text-xs font-medium text-neutral-700 mb-1">
                   {serviceLabel}
                 </label>
-                <select
+                <input
+                  type="text"
+                  list="service-options-list"
+                  required
                   value={clientForm.plan}
                   onChange={(e) => setClientForm({ ...clientForm, plan: e.target.value })}
-                  className="w-full px-3 py-2.5 rounded-xl border border-neutral-300 text-sm bg-white"
-                >
-                  {(serviceOptions.includes(clientForm.plan)
-                    ? serviceOptions
-                    : [...serviceOptions, clientForm.plan]
-                  ).map((opt) => (
-                    <option key={opt} value={opt}>
-                      {opt}
-                    </option>
+                  placeholder={`Type or pick ${serviceLabel.toLowerCase()}`}
+                  className="w-full px-3 py-2.5 rounded-xl border border-neutral-300 text-sm bg-white focus:outline-none focus:border-[#111214]"
+                />
+                <datalist id="service-options-list">
+                  {serviceOptions.map((opt) => (
+                    <option key={opt} value={opt} />
                   ))}
-                </select>
+                </datalist>
               </div>
               <Input
                 label="Amount (₹)"
@@ -3370,6 +3370,26 @@ export default function OwnerDashboard({ user, onLogout }) {
                 required
               />
             </div>
+            {serviceOptions.length > 0 && (
+              <div className="flex flex-wrap gap-1.5 -mt-1">
+                {serviceOptions
+                  .filter((opt) => opt.toLowerCase() !== 'custom')
+                  .map((opt) => (
+                    <button
+                      key={opt}
+                      type="button"
+                      onClick={() => setClientForm({ ...clientForm, plan: opt })}
+                      className={`text-[11px] px-2.5 py-0.5 rounded-full border transition cursor-pointer ${
+                        clientForm.plan === opt
+                          ? 'bg-[#111214] text-white border-[#111214]'
+                          : 'bg-neutral-50 text-neutral-600 border-neutral-200 hover:bg-neutral-100'
+                      }`}
+                    >
+                      {opt}
+                    </button>
+                  ))}
+              </div>
+            )}
             <div className="grid grid-cols-2 gap-3">
               <Input
                 label={startDateLabel}
