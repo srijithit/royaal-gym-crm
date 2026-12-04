@@ -1159,14 +1159,16 @@ export default function OwnerDashboard({ user, onLogout }) {
                       <option value="tanglish">Tanglish</option>
                       <option value="english">English</option>
                     </select>
-                    <button
-                      onClick={handleRunReminderNow}
-                      disabled={isBatchDisabled('daily', overview?.stats?.active ?? 1)}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-50 text-xs font-semibold text-slate-700 cursor-pointer"
-                    >
-                      <Play className="w-3.5 h-3.5 text-indigo-600" />
-                      {batchBtnLabel('daily', `Run ${tenant?.daily_reminder_time || '06:00'} Reminder`)}
-                    </button>
+                    {activePreset.key === 'gym' && (
+                      <button
+                        onClick={handleRunReminderNow}
+                        disabled={isBatchDisabled('daily', overview?.stats?.active ?? 1)}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-50 text-xs font-semibold text-slate-700 cursor-pointer"
+                      >
+                        <Play className="w-3.5 h-3.5 text-indigo-600" />
+                        {batchBtnLabel('daily', `Run ${tenant?.daily_reminder_time || '06:00'} Reminder`)}
+                      </button>
+                    )}
                   </div>
                 </div>
 
@@ -1563,16 +1565,18 @@ export default function OwnerDashboard({ user, onLogout }) {
                       </div>
                     </div>
                     <div className="flex gap-2 mt-4">
-                      <button
-                        onClick={handleRunReminderNow}
-                        disabled={isBatchDisabled('daily', overview?.stats?.active ?? 1)}
-                        className="flex-1 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
-                      >
-                        {batchBtnLabel('daily', 'Send Daily Reminder Now')}
-                      </button>
+                      {activePreset.key === 'gym' && (
+                        <button
+                          onClick={handleRunReminderNow}
+                          disabled={isBatchDisabled('daily', overview?.stats?.active ?? 1)}
+                          className="flex-1 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
+                        >
+                          {batchBtnLabel('daily', 'Send Daily Reminder Now')}
+                        </button>
+                      )}
                       <button
                         onClick={() => setTab('reminders')}
-                        className="px-3.5 py-2 rounded-xl border border-slate-200 hover:bg-slate-50 text-xs font-medium text-slate-700 cursor-pointer"
+                        className={`${activePreset.key === 'gym' ? 'px-3.5' : 'w-full'} py-2 rounded-xl border border-slate-200 hover:bg-slate-50 text-xs font-medium text-slate-700 cursor-pointer`}
                       >
                         Edit
                       </button>
@@ -2586,15 +2590,19 @@ export default function OwnerDashboard({ user, onLogout }) {
                 </div>
 
                 <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-neutral-100">
-                  <button
-                    type="button"
-                    onClick={handleRunReminderNow}
-                    disabled={runningReminder}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-neutral-300 text-neutral-700 hover:bg-neutral-50 text-xs font-medium cursor-pointer"
-                  >
-                    <Play className="w-3.5 h-3.5" />
-                    {runningReminder ? 'Running...' : 'Test Reminder Batch Now'}
-                  </button>
+                  {activePreset.key === 'gym' ? (
+                    <button
+                      type="button"
+                      onClick={handleRunReminderNow}
+                      disabled={runningReminder}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-neutral-300 text-neutral-700 hover:bg-neutral-50 text-xs font-medium cursor-pointer"
+                    >
+                      <Play className="w-3.5 h-3.5" />
+                      {runningReminder ? 'Running...' : 'Test Reminder Batch Now'}
+                    </button>
+                  ) : (
+                    <span />
+                  )}
 
                   <button
                     type="submit"
