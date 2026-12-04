@@ -3105,7 +3105,6 @@ export default function OwnerDashboard({ user, onLogout }) {
       {chatModalClient && (
         <div
           className="fixed inset-0 bg-black/50 flex items-end sm:items-center justify-center p-0 sm:p-4 z-50"
-          onClick={() => setChatModalClient(null)}
         >
           <div
             className="bg-white rounded-t-2xl sm:rounded-2xl max-w-md w-full overflow-hidden border border-[#D1D7DB] shadow-xl flex flex-col max-h-[90vh]"
@@ -3929,8 +3928,8 @@ function Metric({ label, value, tone, actionLabel, onAction, actionDisabled }) {
 
 function Modal({ title, subtitle, onClose, children }) {
   return (
-    <div className="fixed inset-0 bg-black/40 flex items-end sm:items-center justify-center p-0 sm:p-4 z-50" onClick={onClose}>
-      <div className="bg-white rounded-t-2xl sm:rounded-xl max-w-md w-full p-6 border border-neutral-200 shadow-lg max-h-[90vh] overflow-y-auto" onClick={(e) => e.stopPropagation()}>
+    <div className="fixed inset-0 bg-black/40 flex items-end sm:items-center justify-center p-0 sm:p-4 z-50">
+      <div className="bg-white rounded-t-2xl sm:rounded-xl max-w-md w-full p-6 border border-neutral-200 shadow-lg max-h-[90vh] overflow-y-auto">
         {title && <h3 className="text-base font-semibold text-[#111214]">{title}</h3>}
         {subtitle && <p className="text-xs text-neutral-500 mt-0.5 mb-4">{subtitle}</p>}
         {children}

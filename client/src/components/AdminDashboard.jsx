@@ -1775,8 +1775,8 @@ function MobileKpi({ label, value, icon, tint }) {
 
 function Modal({ title, subtitle, onClose, children, maxWidth = 'max-w-md' }) {
   return (
-    <div className="fixed inset-0 bg-black/40 flex items-end sm:items-center justify-center p-0 sm:p-4 z-50" onClick={onClose}>
-      <div className={`bg-white rounded-t-2xl sm:rounded-2xl ${maxWidth} w-full p-6 border border-slate-200 shadow-lg max-h-[90vh] overflow-y-auto`} onClick={(e) => e.stopPropagation()}>
+    <div className="fixed inset-0 bg-black/40 flex items-end sm:items-center justify-center p-0 sm:p-4 z-50">
+      <div className={`bg-white rounded-t-2xl sm:rounded-2xl ${maxWidth} w-full p-6 border border-slate-200 shadow-lg max-h-[90vh] overflow-y-auto`}>
         <h3 className="text-base font-semibold text-slate-900">{title}</h3>
         {subtitle && <p className="text-xs text-slate-500 mt-0.5 mb-4">{subtitle}</p>}
         {children}
