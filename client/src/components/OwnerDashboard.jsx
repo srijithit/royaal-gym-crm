@@ -26,6 +26,13 @@ import {
   MessageCircle
 } from 'lucide-react';
 import { api } from '../api.js';
+import {
+  buildTemplateVars,
+  getBusinessPreset,
+  getPresetTemplate,
+  parseExtraData,
+  renderPresetTemplate
+} from '../../../server/businessPresets.js';
 
 function todayIso() {
   return new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
@@ -60,7 +67,7 @@ function addDaysIso(dateStr, days) {
 }
 
 function renderPreview(tpl, vars) {
-  return String(tpl || '').replace(/\{\{\s*(\w+)\s*\}\}/g, (_, k) => vars[k] ?? '');
+  return renderPresetTemplate(tpl, vars);
 }
 
 function initials(name) {
@@ -71,32 +78,48 @@ function initials(name) {
     .join('');
 }
 
-const LANG_TEMPLATES = {
-  tanglish: {
-    daily_checkin:
-      'Good morning {{name}}! Daily workout miss pannadhinga—gym-ku regular-aa vaanga. See you at {{gym}} today!',
-    expiring:
-      'Hi {{name}}, unga {{plan}} membership {{expiry}} anniku mudiyudhu. Renew panna indha message-ku reply pannunga. - {{gym}}',
-    pending:
-      'Hi {{name}}, unga {{plan}} membership fee (Rs. {{amount}}) pending-la irukku. Payment mudikka indha message-ku reply pannunga. - {{gym}}',
-    expired:
-      'Hi {{name}}, unga {{plan}} membership {{expiry}} anniku expire aayiduchu. Renew panna indha message-ku reply pannunga. - {{gym}}',
-    paid:
-      'Hi {{name}}, unga {{plan}} membership payment (Rs. {{amount}}) received! New expiry: {{expiry}}. Thank you! - {{gym}}'
-  },
-  english: {
-    daily_checkin:
-      'Good morning {{name}}! Stay consistent with your workouts and hit the gym today. See you at {{gym}}!',
-    expiring:
-      'Hi {{name}}, your {{plan}} membership expires on {{expiry}}. Reply to this message to renew. - {{gym}}',
-    pending:
-      'Hi {{name}}, your {{plan}} membership fee (Rs. {{amount}}) is pending. Please reply to this message to complete payment. - {{gym}}',
-    expired:
-      'Hi {{name}}, your {{plan}} membership expired on {{expiry}}. Reply to this message to renew your plan. - {{gym}}',
-    paid:
-      'Hi {{name}}, we received your {{plan}} membership payment (Rs. {{amount}}). New expiry: {{expiry}}. Thank you! - {{gym}}'
+function makeEmptyClientForm(preset) {
+  const p = preset || getBusinessPreset('gym');
+  const start = todayIso();
+  const days = p.ui?.defaultDurationDays ?? 30;
+  const extraDefaults = {};
+  for (const f of p.extraFields || []) {
+    extraDefaults[f.key] = '';
   }
-};
+  return {
+    name: '',
+    phone: '',
+    plan: p.serviceOptions?.[0] || 'Monthly',
+    startDate: start,
+    expiryDate: addDaysIso(start, days),
+    amount: String(p.ui?.defaultAmount ?? 1500),
+    paidStatus: 'Pending',
+    workflowStatus: Array.isArray(p.workflowStatuses) ? p.workflowStatuses[0] : '',
+    extraData: extraDefaults,
+    optIn: true
+  };
+}
+
+function buildSettingsTemplatesForPreset(tenant, preset, language) {
+  const bType = preset?.key || tenant?.business_type || 'gym';
+  const lang = language === 'english' ? 'english' : 'tanglish';
+  const sameAsSaved = lang === (tenant?.message_language || 'tanglish');
+  return {
+    dailyCheckinTemplate:
+      (sameAsSaved && tenant?.daily_checkin_template) ||
+      getPresetTemplate(bType, 'daily_checkin', lang),
+    readyTemplate:
+      (sameAsSaved && tenant?.ready_template) || getPresetTemplate(bType, 'ready_alert', lang),
+    expiryTemplate:
+      (sameAsSaved && (tenant?.expiry_template || tenant?.reminder_template)) ||
+      getPresetTemplate(bType, 'expiring', lang),
+    pendingTemplate:
+      (sameAsSaved && tenant?.pending_template) || getPresetTemplate(bType, 'pending', lang),
+    expiredTemplate:
+      (sameAsSaved && tenant?.expired_template) || getPresetTemplate(bType, 'expired', lang),
+    paidTemplate: (sameAsSaved && tenant?.paid_template) || getPresetTemplate(bType, 'paid', lang)
+  };
+}
 
 export default function OwnerDashboard({ user, onLogout }) {
   const [tab, setTab] = useState('home');
@@ -109,18 +132,21 @@ export default function OwnerDashboard({ user, onLogout }) {
 
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
+  const [stageFilter, setStageFilter] = useState('all');
   const [showAddClient, setShowAddClient] = useState(false);
   const [editingClient, setEditingClient] = useState(null);
-  const [clientForm, setClientForm] = useState({
-    name: '',
-    phone: '',
-    plan: 'Monthly',
-    startDate: todayIso(),
-    expiryDate: addDaysIso(todayIso(), 30),
-    amount: '1500',
-    paidStatus: 'Pending',
-    optIn: true
+  const [clientForm, setClientForm] = useState(() => makeEmptyClientForm(getBusinessPreset('gym')));
+
+  const [stageModal, setStageModal] = useState(null);
+  const [stageForm, setStageForm] = useState({
+    workflowStatus: '',
+    sendWhatsApp: true,
+    recipientPhone: '',
+    customMessage: '',
+    language: 'tanglish',
+    includeImage: true
   });
+  const [savingStage, setSavingStage] = useState(false);
 
   const [paidModal, setPaidModal] = useState(null);
   const [paidReceipt, setPaidReceipt] = useState(null);
@@ -128,6 +154,7 @@ export default function OwnerDashboard({ user, onLogout }) {
     paidStatus: 'Paid',
     newExpiry: '',
     amount: '',
+    workflowStatus: '',
     sendWhatsApp: true,
     recipientPhone: '',
     language: 'tanglish',
@@ -191,8 +218,10 @@ export default function OwnerDashboard({ user, onLogout }) {
       setClients(cl.clients || []);
       setLogs(lg.logs || []);
       if (ov.tenant) {
+        const preset = ov.preset || getBusinessPreset(ov.tenant.business_type);
+        const lang = ov.tenant.message_language || 'tanglish';
         setTestMessage((prev) => prev || `Test message from ${ov.tenant.gym_name}.`);
-        setMessageLanguage((prev) => prev || ov.tenant.message_language || 'tanglish');
+        setMessageLanguage((prev) => prev || lang);
         setReportConfigForm({
           ownerWhatsappNumber: ov.tenant.owner_whatsapp_number || '',
           dailyReportEnabled: ov.tenant.daily_report_enabled !== 0
@@ -201,18 +230,12 @@ export default function OwnerDashboard({ user, onLogout }) {
           prev || {
             gymName: ov.tenant.gym_name,
             ownerPhone: ov.tenant.owner_phone,
-            messageLanguage: ov.tenant.message_language || 'tanglish',
+            messageLanguage: lang,
             dailyReminderEnabled: Boolean(ov.tenant.daily_reminder_enabled),
             dailyReminderTime: ov.tenant.daily_reminder_time || '06:00',
             reminderDaysBefore: ov.tenant.reminder_days_before ?? 3,
-            dailyCheckinTemplate:
-              ov.tenant.daily_checkin_template || LANG_TEMPLATES.tanglish.daily_checkin,
-            expiryTemplate:
-              ov.tenant.expiry_template ||
-              ov.tenant.reminder_template ||
-              LANG_TEMPLATES.tanglish.expiring,
-            paidTemplate: ov.tenant.paid_template || LANG_TEMPLATES.tanglish.paid,
-            customNotifyPhone: ov.tenant.custom_notify_phone || ''
+            customNotifyPhone: ov.tenant.custom_notify_phone || '',
+            ...buildSettingsTemplatesForPreset(ov.tenant, preset, lang)
           }
         );
       }
@@ -297,31 +320,44 @@ export default function OwnerDashboard({ user, onLogout }) {
     }
   }
 
+  const tenant = overview?.tenant;
+  const activePreset = overview?.preset || getBusinessPreset(tenant?.business_type);
+  const recordSingular = activePreset.recordSingular || 'Client';
+  const recordPlural = activePreset.recordPlural || 'Clients';
+  const serviceLabel = activePreset.serviceLabel || 'Plan';
+  const serviceOptions = activePreset.serviceOptions || ['Standard'];
+  const startDateLabel = activePreset.startDateLabel || 'Start Date';
+  const dueDateLabel = activePreset.dueDateLabel || 'Due Date';
+  const workflowStatuses = Array.isArray(activePreset.workflowStatuses)
+    ? activePreset.workflowStatuses
+    : null;
+  const extraFields = Array.isArray(activePreset.extraFields) ? activePreset.extraFields : [];
+  const uiCfg = activePreset.ui || {};
+  const reportLabels = activePreset.dailyReportLabels || {};
+
   function openAddClientModal() {
     setEditingClient(null);
-    setClientForm({
-      name: '',
-      phone: '',
-      plan: 'Monthly',
-      startDate: todayIso(),
-      expiryDate: addDaysIso(todayIso(), 30),
-      amount: '1500',
-      paidStatus: 'Pending',
-      optIn: true
-    });
+    setClientForm(makeEmptyClientForm(activePreset));
     setShowAddClient(true);
   }
 
   function openEditClientModal(client) {
     setEditingClient(client);
+    const parsedExtra = parseExtraData(client.extraData ?? client.extra_data);
+    const extraObj = {};
+    for (const f of extraFields) {
+      extraObj[f.key] = parsedExtra[f.key] !== undefined && parsedExtra[f.key] !== null ? String(parsedExtra[f.key]) : '';
+    }
     setClientForm({
       name: client.name,
       phone: client.phone,
       plan: client.plan,
       startDate: client.start_date,
       expiryDate: client.expiry_date,
-      amount: String(client.amount ?? 1500),
+      amount: String(client.amount ?? uiCfg.defaultAmount ?? 1500),
       paidStatus: client.paid_status,
+      workflowStatus: client.workflow_status || (workflowStatuses ? workflowStatuses[0] : ''),
+      extraData: { ...parsedExtra, ...extraObj },
       optIn: Boolean(client.opt_in)
     });
     setShowAddClient(true);
@@ -332,30 +368,26 @@ export default function OwnerDashboard({ user, onLogout }) {
     setError('');
     setNotice('');
     try {
+      const payload = {
+        ...clientForm,
+        workflowStatus: workflowStatuses ? clientForm.workflowStatus || workflowStatuses[0] : null,
+        extraData: clientForm.extraData || {}
+      };
       if (editingClient) {
         await api(`/api/owner/clients/${editingClient.id}`, {
           method: 'PATCH',
-          body: clientForm
+          body: payload
         });
         setNotice(
           `Updated ${clientForm.name} (Daily Reminder: ${clientForm.optIn ? 'ON' : 'OFF'}).`
         );
       } else {
-        await api('/api/owner/clients', { method: 'POST', body: clientForm });
-        setNotice(`Added ${clientForm.name}.`);
+        await api('/api/owner/clients', { method: 'POST', body: payload });
+        setNotice(`Added ${recordSingular.toLowerCase()} ${clientForm.name}.`);
       }
       setShowAddClient(false);
       setEditingClient(null);
-      setClientForm({
-        name: '',
-        phone: '',
-        plan: 'Monthly',
-        startDate: todayIso(),
-        expiryDate: addDaysIso(todayIso(), 30),
-        amount: '1500',
-        paidStatus: 'Pending',
-        optIn: true
-      });
+      setClientForm(makeEmptyClientForm(activePreset));
       await loadAll();
     } catch (err) {
       setError(err.message);
@@ -365,13 +397,23 @@ export default function OwnerDashboard({ user, onLogout }) {
   function openPaidModal(client) {
     setPaidReceipt(null);
     setPaidModal(client);
+    const extendsDue = Boolean(uiCfg.extendsDueDateOnPay);
+    const nextDue = extendsDue
+      ? addDaysIso(
+          client.expiry_date >= todayIso() ? client.expiry_date : todayIso(),
+          client.plan === 'Annual' || client.plan === 'Yearly'
+            ? 365
+            : client.plan === 'Quarterly'
+              ? 90
+              : 30
+        )
+      : client.expiry_date || todayIso();
+
     setPaidForm({
       paidStatus: 'Paid',
-      newExpiry: addDaysIso(
-        client.expiry_date >= todayIso() ? client.expiry_date : todayIso(),
-        client.plan === 'Annual' ? 365 : client.plan === 'Quarterly' ? 90 : 30
-      ),
-      amount: String(client.amount || 1500),
+      newExpiry: nextDue,
+      amount: String(client.amount || uiCfg.defaultAmount || 1500),
+      workflowStatus: client.workflow_status || (workflowStatuses ? workflowStatuses[0] : ''),
       sendWhatsApp: true,
       recipientPhone: client.phone,
       language: messageLanguage,
@@ -381,17 +423,87 @@ export default function OwnerDashboard({ user, onLogout }) {
 
   function getPaidPreviewText() {
     if (!paidModal) return '';
+    const lang = paidForm.language === 'english' ? 'english' : 'tanglish';
     const tpl =
-      paidForm.language === (tenant?.message_language || 'tanglish') && tenant?.paid_template
+      lang === (tenant?.message_language || 'tanglish') && tenant?.paid_template
         ? tenant.paid_template
-        : LANG_TEMPLATES[paidForm.language].paid;
-    return renderPreview(tpl, {
-      name: paidModal.name,
-      plan: paidModal.plan,
-      amount: paidForm.amount || paidModal.amount,
-      expiry: paidForm.newExpiry || paidModal.expiry_date,
-      gym: tenant?.gym_name || 'Your Gym'
+        : getPresetTemplate(activePreset.key, 'paid', lang);
+    return renderPreview(
+      tpl,
+      buildTemplateVars(tenant, {
+        ...paidModal,
+        amount: paidForm.amount || paidModal.amount,
+        expiry_date: paidForm.newExpiry || paidModal.expiry_date
+      })
+    );
+  }
+
+  function openStageModal(client, stageOverride = null) {
+    const targetStage =
+      stageOverride ||
+      activePreset.readyStatus ||
+      client.workflow_status ||
+      (workflowStatuses ? workflowStatuses[0] : '');
+    setStageModal(client);
+    setStageForm({
+      workflowStatus: targetStage,
+      sendWhatsApp: true,
+      recipientPhone: client.phone,
+      customMessage: formatClientTemplate(client, 'ready_alert', messageLanguage),
+      language: messageLanguage,
+      includeImage: true
     });
+  }
+
+  async function handleQuickStageChange(client, nextStage) {
+    if (activePreset.readyStatus && nextStage === activePreset.readyStatus) {
+      openStageModal(client, nextStage);
+      return;
+    }
+    setError('');
+    setNotice('');
+    try {
+      await api(`/api/owner/clients/${client.id}/workflow`, {
+        method: 'POST',
+        body: { workflowStatus: nextStage, sendWhatsApp: false }
+      });
+      setNotice(`Updated ${client.name} stage to ${nextStage}.`);
+      await loadAll();
+    } catch (err) {
+      setError(err.message);
+    }
+  }
+
+  async function handleSaveStageSubmit(e) {
+    e.preventDefault();
+    if (!stageModal) return;
+    setError('');
+    setNotice('');
+    setSavingStage(true);
+    try {
+      const res = await api(`/api/owner/clients/${stageModal.id}/workflow`, {
+        method: 'POST',
+        body: stageForm
+      });
+      if (stageForm.sendWhatsApp) {
+        if (res.delivery?.ok) {
+          setNotice(
+            `Stage updated to ${stageForm.workflowStatus} and WhatsApp alert sent to ${res.delivery.recipientPhone}.`
+          );
+          setStageModal(null);
+        } else {
+          setError(res.delivery?.error || 'Stage updated, but WhatsApp delivery failed');
+        }
+      } else {
+        setNotice(`Updated ${stageModal.name} stage to ${stageForm.workflowStatus}.`);
+        setStageModal(null);
+      }
+      await loadAll();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setSavingStage(false);
+    }
   }
 
   async function handleMarkPaidSubmit(e) {
@@ -578,17 +690,36 @@ export default function OwnerDashboard({ user, onLogout }) {
 
   function formatClientTemplate(client, reason, language) {
     const lang = language === 'english' ? 'english' : 'tanglish';
-    let tpl = LANG_TEMPLATES[lang][reason] || LANG_TEMPLATES[lang].expiring;
-    if (lang === (tenant?.message_language || 'tanglish') && reason === 'expiring') {
-      tpl = tenant?.expiry_template || tenant?.reminder_template || tpl;
+    const tenantLang = tenant?.message_language === 'english' ? 'english' : 'tanglish';
+    let tpl = getPresetTemplate(activePreset.key, reason, lang);
+    if (lang === tenantLang) {
+      if (reason === 'daily_checkin' && tenant?.daily_checkin_template) {
+        tpl = tenant.daily_checkin_template;
+      } else if (reason === 'ready_alert' && tenant?.ready_template) {
+        tpl = tenant.ready_template;
+      } else if (reason === 'expiring' && (tenant?.expiry_template || tenant?.reminder_template)) {
+        tpl = tenant.expiry_template || tenant.reminder_template;
+      } else if (reason === 'pending' && tenant?.pending_template) {
+        tpl = tenant.pending_template;
+      } else if (reason === 'expired' && tenant?.expired_template) {
+        tpl = tenant.expired_template;
+      } else if (reason === 'paid' && tenant?.paid_template) {
+        tpl = tenant.paid_template;
+      }
     }
-    return renderPreview(tpl, {
-      name: client.name,
-      plan: client.plan,
-      expiry: client.expiry_date,
-      amount: client.amount,
-      gym: tenant?.gym_name || 'Your Gym'
-    });
+    return renderPreview(tpl, buildTemplateVars(tenant, client));
+  }
+
+  function getExtraEntries(client) {
+    const parsed = parseExtraData(client?.extraData ?? client?.extra_data);
+    const items = [];
+    for (const f of extraFields) {
+      const val = parsed[f.key];
+      if (val !== undefined && val !== null && String(val).trim() !== '') {
+        items.push({ key: f.key, label: f.label, value: String(val) });
+      }
+    }
+    return items;
   }
 
   async function handleSendGroupReminder(group) {
@@ -604,13 +735,17 @@ export default function OwnerDashboard({ user, onLogout }) {
         setCooldowns((prev) => ({ ...prev, [group]: res.cooldownSeconds }));
       }
       const label =
-        group === 'pending' ? 'Pending' : group === 'expiring' ? 'Expiring (3d)' : 'Expired';
+        group === 'pending'
+          ? 'Pending'
+          : group === 'expiring'
+            ? `${uiCfg.dueSoonBadge || 'Due Soon'} (${tenant?.reminder_days_before ?? 3}d)`
+            : uiCfg.overdueBadge || 'Overdue';
       if (res.background) {
         setNotice(
           `Sending ${res.matched} ${label} reminders safely in background (4–8s anti-ban delay per message, ~${res.estimatedSeconds}s total).`
         );
       } else if (res.matched === 0) {
-        setNotice(`No opted-in ${label} members to message right now.`);
+        setNotice(`No opted-in ${label} ${recordPlural.toLowerCase()} to message right now.`);
       } else if (res.failed > 0 && res.sent === 0) {
         const firstErr = res.results?.[0]?.error || 'Send failed';
         setError(`${label} reminders failed (${res.failed}/${res.matched}): ${firstErr}`);
@@ -715,7 +850,7 @@ export default function OwnerDashboard({ user, onLogout }) {
   }, [chatMessages.length, chatModalClient?.id]);
 
   async function handleClearAllLogs() {
-    if (!window.confirm('Clear all WhatsApp delivery logs for this gym?')) return;
+    if (!window.confirm('Clear all WhatsApp delivery logs for this shop?')) return;
     setError('');
     setNotice('');
     setClearingLogs(true);
@@ -767,16 +902,27 @@ export default function OwnerDashboard({ user, onLogout }) {
 
   const filteredClients = clients.filter((c) => {
     const q = search.trim().toLowerCase();
+    const extraValues = Object.values(parseExtraData(c.extraData ?? c.extra_data))
+      .map((v) => String(v).toLowerCase())
+      .join(' ');
     const matchesSearch =
-      !q || c.name.toLowerCase().includes(q) || c.phone.includes(q) || c.plan.toLowerCase().includes(q);
+      !q ||
+      c.name.toLowerCase().includes(q) ||
+      c.phone.includes(q) ||
+      c.plan.toLowerCase().includes(q) ||
+      (c.workflow_status && c.workflow_status.toLowerCase().includes(q)) ||
+      extraValues.includes(q);
     if (!matchesSearch) return false;
+    if (workflowStatuses && stageFilter !== 'all') {
+      const stageVal = c.workflow_status || workflowStatuses[0];
+      if (stageVal !== stageFilter) return false;
+    }
     if (statusFilter === 'pending') return c.paid_status === 'Pending';
     if (statusFilter === 'expiring') return c.expiry_date >= today && c.expiry_date <= target3Days;
     if (statusFilter === 'expired') return c.expiry_date < today;
     return true;
   });
 
-  const tenant = overview?.tenant;
   const headerImageUrl = tenant?.header_image_path
     ? `/${tenant.header_image_path.replace(/\\/g, '/').replace(/^data\//, '')}`
     : null;
@@ -786,12 +932,37 @@ export default function OwnerDashboard({ user, onLogout }) {
 
   const desktopNavItems = [
     { id: 'home', label: 'Dashboard', icon: Home },
-    { id: 'clients', label: 'Clients & Billing', icon: Users },
+    { id: 'clients', label: uiCfg.navRecordsLabel || `${recordPlural} & Billing`, icon: Users },
     { id: 'whatsapp', label: 'WhatsApp Web', icon: QrCode },
-    { id: 'reminders', label: '6 AM Reminders', icon: Clock },
+    { id: 'reminders', label: uiCfg.navRemindersLabel || 'Daily Reminders', icon: Clock },
     { id: 'reports', label: 'Daily Reports', icon: BarChart3 },
     { id: 'logs', label: `Delivery Logs (${logs.length})`, icon: MessageSquare }
   ];
+
+  const sampleRecord = clients[0] || {
+    name: `Sample ${recordSingular}`,
+    plan: serviceOptions[0] || 'Standard',
+    start_date: today,
+    expiry_date: addDaysIso(today, uiCfg.defaultDurationDays ?? 7),
+    amount: uiCfg.defaultAmount ?? 1000,
+    workflow_status: workflowStatuses?.[0] || '',
+    extraData: Object.fromEntries(
+      extraFields.map((f) => [
+        f.key,
+        f.type === 'number'
+          ? 2
+          : f.type === 'date'
+            ? addDaysIso(today, 3)
+            : f.type === 'time'
+              ? '14:30'
+              : f.key === 'room_number'
+                ? '204'
+                : f.key === 'stylist_name'
+                  ? 'Priya'
+                  : 'Chest 38, Waist 32'
+      ])
+    )
+  };
 
   const totalMembers = clients.length;
   const paidPct = totalMembers > 0 ? Math.round((paidCount / totalMembers) * 100) : 0;
@@ -807,14 +978,14 @@ export default function OwnerDashboard({ user, onLogout }) {
           <div className="h-16 px-4 flex items-center gap-3 border-b border-neutral-800">
             <img
               src="/royaal-logo.jpg"
-              alt="Royaal Gym Pro"
+              alt="Royaal Tech"
               className="w-10 h-10 rounded-lg object-cover border border-neutral-800 shrink-0"
             />
             <div className="min-w-0">
               <div className="font-semibold text-sm text-white leading-tight truncate">
-                Royaal Gym Pro
+                {activePreset.label}
               </div>
-              <div className="text-[11px] text-neutral-400 truncate">Automation · Growth</div>
+              <div className="text-[11px] text-neutral-400 truncate">Royaal Tech SaaS</div>
             </div>
           </div>
 
@@ -855,7 +1026,7 @@ export default function OwnerDashboard({ user, onLogout }) {
             )}
             <div className="min-w-0 flex-1">
               <div className="text-xs font-semibold text-white truncate">
-                {tenant?.gym_name || 'Your Gym'}
+                {tenant?.gym_name || 'Your Shop'}
               </div>
               <div className="text-[11px] text-neutral-400 flex items-center gap-1.5">
                 <span
@@ -899,14 +1070,14 @@ export default function OwnerDashboard({ user, onLogout }) {
             <div className="min-w-0">
               <div className="flex items-center gap-2">
                 <h1 className="text-sm font-semibold text-slate-900 truncate">
-                  <span className="md:hidden">{tenant?.gym_name || 'Gym Dashboard'}</span>
+                  <span className="md:hidden">{tenant?.gym_name || 'Shop Dashboard'}</span>
                   <span className="hidden md:inline">
-                    {tenant?.gym_name || 'Gym'} · {desktopNavItems.find((n) => n.id === tab)?.label}
+                    {tenant?.gym_name || 'Shop'} · {desktopNavItems.find((n) => n.id === tab)?.label}
                   </span>
                 </h1>
               </div>
               <p className="md:hidden text-[11px] text-slate-500 leading-tight">
-                {desktopNavItems.find((n) => n.id === tab)?.label}
+                {activePreset.label} · {desktopNavItems.find((n) => n.id === tab)?.label}
               </p>
             </div>
           </div>
@@ -937,7 +1108,7 @@ export default function OwnerDashboard({ user, onLogout }) {
               className="hidden sm:inline-flex items-center gap-1.5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold px-3.5 py-2 rounded-xl cursor-pointer"
             >
               <Plus className="w-3.5 h-3.5" />
-              Add Client
+              {uiCfg.addButtonLabel || `Add ${recordSingular}`}
             </button>
             <button
               onClick={onLogout}
@@ -968,9 +1139,14 @@ export default function OwnerDashboard({ user, onLogout }) {
               <div className="hidden md:block space-y-5">
                 <div className="flex items-center justify-between">
                   <div>
-                    <h2 className="text-2xl font-bold text-slate-900 tracking-tight">Dashboard</h2>
+                    <div className="flex items-center gap-2">
+                      <h2 className="text-2xl font-bold text-slate-900 tracking-tight">Dashboard</h2>
+                      <span className="text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200">
+                        {activePreset.label}
+                      </span>
+                    </div>
                     <p className="text-xs text-slate-500 mt-0.5">
-                      Track your gym members, payments, 6 AM reminders &amp; WhatsApp automation.
+                      Track your {recordPlural.toLowerCase()}, payments, daily reminders &amp; WhatsApp Web automation.
                     </p>
                   </div>
                   <div className="flex items-center gap-2">
@@ -989,7 +1165,7 @@ export default function OwnerDashboard({ user, onLogout }) {
                       className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-50 text-xs font-semibold text-slate-700 cursor-pointer"
                     >
                       <Play className="w-3.5 h-3.5 text-indigo-600" />
-                      {batchBtnLabel('daily', 'Run 6 AM Reminder')}
+                      {batchBtnLabel('daily', `Run ${tenant?.daily_reminder_time || '06:00'} Reminder`)}
                     </button>
                   </div>
                 </div>
@@ -1001,7 +1177,7 @@ export default function OwnerDashboard({ user, onLogout }) {
                       <Users className="w-5 h-5" />
                     </div>
                     <div>
-                      <div className="text-xs text-slate-500 font-medium">Total Clients</div>
+                      <div className="text-xs text-slate-500 font-medium">Total {recordPlural}</div>
                       <div className="text-2xl font-bold tabular-nums text-slate-900">
                         {overview?.stats?.total ?? 0}
                       </div>
@@ -1013,7 +1189,7 @@ export default function OwnerDashboard({ user, onLogout }) {
                       <CheckCircle2 className="w-5 h-5" />
                     </div>
                     <div>
-                      <div className="text-xs text-slate-500 font-medium">Paid Members</div>
+                      <div className="text-xs text-slate-500 font-medium">Paid {recordPlural}</div>
                       <div className="text-2xl font-bold tabular-nums text-slate-900">
                         {paidCount}
                       </div>
@@ -1047,7 +1223,9 @@ export default function OwnerDashboard({ user, onLogout }) {
                         <Calendar className="w-5 h-5" />
                       </div>
                       <div>
-                        <div className="text-xs text-slate-500 font-medium">Expiring / Expired</div>
+                        <div className="text-xs text-slate-500 font-medium">
+                          {uiCfg.dueSoonBadge || 'Due Soon'} / {uiCfg.overdueBadge || 'Overdue'}
+                        </div>
                         <div className="text-2xl font-bold tabular-nums text-slate-900">
                           {expiringCount + expiredCount}
                         </div>
@@ -1138,7 +1316,7 @@ export default function OwnerDashboard({ user, onLogout }) {
                         </div>
                         <div className="flex items-center justify-between">
                           <span className="flex items-center gap-2 text-slate-600">
-                            <span className="w-2 h-2 rounded-full bg-rose-500" /> Expired
+                            <span className="w-2 h-2 rounded-full bg-rose-500" /> {uiCfg.overdueBadge || 'Overdue'}
                           </span>
                           <span className="font-semibold tabular-nums text-slate-900">
                             {expiredCount}
@@ -1152,7 +1330,7 @@ export default function OwnerDashboard({ user, onLogout }) {
                   <div className="col-span-4 bg-white rounded-2xl border border-slate-200 p-5 shadow-xs flex flex-col justify-between">
                     <div className="flex items-center justify-between mb-3">
                       <h3 className="text-sm font-semibold text-slate-900">
-                        Renewals &amp; Pending Dues
+                        {dueDateLabel}s &amp; Pending Dues
                       </h3>
                       <button
                         onClick={() => setTab('clients')}
@@ -1163,7 +1341,7 @@ export default function OwnerDashboard({ user, onLogout }) {
                     </div>
                     {upcomingList.length === 0 ? (
                       <p className="text-xs text-slate-500 my-auto">
-                        All members are paid and up to date.
+                        All {recordPlural.toLowerCase()} are paid and up to date.
                       </p>
                     ) : (
                       <div className="space-y-2.5">
@@ -1221,7 +1399,7 @@ export default function OwnerDashboard({ user, onLogout }) {
 
                     <div className="space-y-2 my-3 text-xs">
                       <div className="flex items-center justify-between">
-                        <span className="text-slate-600">Daily 6 AM Reminders</span>
+                        <span className="text-slate-600">Daily Auto Reminders</span>
                         <span
                           className={`font-semibold ${
                             tenant?.daily_reminder_enabled ? 'text-emerald-700' : 'text-slate-400'
@@ -1267,7 +1445,7 @@ export default function OwnerDashboard({ user, onLogout }) {
                 <div className="grid grid-cols-12 gap-5">
                   <div className="col-span-7 bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-xs">
                     <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between">
-                      <h3 className="text-sm font-semibold text-slate-900">Recent Clients</h3>
+                      <h3 className="text-sm font-semibold text-slate-900">Recent {recordPlural}</h3>
                       <button
                         onClick={() => setTab('clients')}
                         className="text-xs font-medium text-indigo-600 hover:text-indigo-700 cursor-pointer"
@@ -1277,16 +1455,17 @@ export default function OwnerDashboard({ user, onLogout }) {
                     </div>
                     {clients.length === 0 ? (
                       <div className="p-8 text-center text-xs text-slate-500">
-                        No clients added yet. Click <strong>+ Add Client</strong> above.
+                        No {recordPlural.toLowerCase()} added yet. Click{' '}
+                        <strong>+ {uiCfg.addButtonLabel || `Add ${recordSingular}`}</strong> above.
                       </div>
                     ) : (
                       <table className="w-full text-xs text-left">
                         <thead className="bg-slate-50 text-[11px] uppercase text-slate-500 border-b border-slate-200">
                           <tr>
                             <th className="px-4 py-2.5">Name</th>
-                            <th className="px-4 py-2.5">Phone</th>
+                            <th className="px-4 py-2.5">{serviceLabel}</th>
                             <th className="px-4 py-2.5">Status</th>
-                            <th className="px-4 py-2.5">Expiry</th>
+                            <th className="px-4 py-2.5">{dueDateLabel}</th>
                             <th className="px-4 py-2.5 text-right">Actions</th>
                           </tr>
                         </thead>
@@ -1295,11 +1474,18 @@ export default function OwnerDashboard({ user, onLogout }) {
                             <tr key={c.id} className="hover:bg-slate-50/70">
                               <td className="px-4 py-2.5">
                                 <div className="font-medium text-slate-900">{c.name}</div>
-                                <div className="text-[10px] text-slate-400">
-                                  {c.opt_in ? 'Daily ON' : 'Daily OFF'}
+                                <div className="text-[10px] font-mono text-slate-400">
+                                  {c.phone} · {c.opt_in ? 'Daily ON' : 'Daily OFF'}
                                 </div>
                               </td>
-                              <td className="px-4 py-2.5 font-mono text-slate-500">{c.phone}</td>
+                              <td className="px-4 py-2.5 text-slate-700">
+                                <div>{c.plan}</div>
+                                {workflowStatuses && (
+                                  <span className="inline-block mt-0.5 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700">
+                                    {c.workflow_status || workflowStatuses[0]}
+                                  </span>
+                                )}
+                              </td>
                               <td className="px-4 py-2.5">
                                 <span
                                   className={`px-2 py-0.5 rounded-full font-semibold ${
@@ -1319,6 +1505,14 @@ export default function OwnerDashboard({ user, onLogout }) {
                                 >
                                   Edit
                                 </button>
+                                {workflowStatuses && (
+                                  <button
+                                    onClick={() => openStageModal(c)}
+                                    className="px-2 py-1 rounded border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 cursor-pointer"
+                                  >
+                                    {uiCfg.readyActionLabel || 'Ready Notify'}
+                                  </button>
+                                )}
                                 <button
                                   onClick={() => openRemindModal(c)}
                                   className="px-2 py-1 rounded border border-slate-200 text-slate-700 hover:bg-slate-100 cursor-pointer"
@@ -1343,7 +1537,7 @@ export default function OwnerDashboard({ user, onLogout }) {
                     <div>
                       <div className="flex items-center justify-between mb-3">
                         <h3 className="text-sm font-semibold text-slate-900">
-                          6 AM Daily Gym Reminder
+                          {uiCfg.dailyReminderTitle || 'Daily Reminder'}
                         </h3>
                         <span className="text-[11px] font-mono px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700">
                           {tenant?.daily_reminder_time || '06:00'} IST
@@ -1361,14 +1555,8 @@ export default function OwnerDashboard({ user, onLogout }) {
                           <p className="leading-relaxed">
                             {renderPreview(
                               settingsForm?.dailyCheckinTemplate ||
-                                LANG_TEMPLATES[messageLanguage].daily_checkin,
-                              {
-                                name: clients[0]?.name || 'Member',
-                                plan: 'Monthly',
-                                expiry: today,
-                                amount: '1500',
-                                gym: tenant?.gym_name || 'Your Gym'
-                              }
+                                getPresetTemplate(activePreset.key, 'daily_checkin', messageLanguage),
+                              buildTemplateVars(tenant, sampleRecord)
                             )}
                           </p>
                         </div>
@@ -1380,7 +1568,7 @@ export default function OwnerDashboard({ user, onLogout }) {
                         disabled={isBatchDisabled('daily', overview?.stats?.active ?? 1)}
                         className="flex-1 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
                       >
-                        {batchBtnLabel('daily', 'Send 6 AM Reminder Now')}
+                        {batchBtnLabel('daily', 'Send Daily Reminder Now')}
                       </button>
                       <button
                         onClick={() => setTab('reminders')}
@@ -1395,15 +1583,18 @@ export default function OwnerDashboard({ user, onLogout }) {
 
               {/* Mobile Home Screen */}
               <div className="md:hidden space-y-4">
-              {/* Hero Total Clients Banner */}
+              {/* Hero Total Records Banner */}
               <div className="bg-black text-white rounded-2xl p-5 flex items-center justify-between">
                 <div>
-                  <div className="text-xs text-slate-400 font-medium">Total Clients</div>
+                  <div className="text-xs text-slate-400 font-medium">
+                    Total {recordPlural} · {activePreset.label}
+                  </div>
                   <div className="text-3xl font-bold tabular-nums mt-1">
                     {overview?.stats?.total ?? 0}
                   </div>
                   <div className="mt-2 inline-flex items-center gap-1.5 text-[11px] font-mono px-2 py-0.5 rounded-full bg-white/10 text-emerald-300">
-                    {overview?.stats?.active ?? 0} active · {expiredCount} expired
+                    {overview?.stats?.active ?? 0} active · {expiredCount}{' '}
+                    {(uiCfg.overdueBadge || 'Overdue').toLowerCase()}
                   </div>
                 </div>
                 <button
@@ -1411,11 +1602,11 @@ export default function OwnerDashboard({ user, onLogout }) {
                   className="px-3.5 py-2 rounded-xl bg-indigo-600 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
                 >
                   <Plus className="w-3.5 h-3.5" />
-                  Add Client
+                  {uiCfg.addButtonLabel || `Add ${recordSingular}`}
                 </button>
               </div>
 
-              {/* 3-Up Status Cards (Paid / Pending / Expiring 3d) */}
+              {/* 3-Up Status Cards (Paid / Pending / Due Soon) */}
               <div className="grid grid-cols-3 gap-2.5">
                 <button
                   onClick={() => {
@@ -1448,7 +1639,9 @@ export default function OwnerDashboard({ user, onLogout }) {
                   }}
                   className="bg-white border border-neutral-200 rounded-2xl p-3.5 text-left cursor-pointer"
                 >
-                  <div className="text-[11px] font-medium text-neutral-600">Expiring</div>
+                  <div className="text-[11px] font-medium text-neutral-600">
+                    {uiCfg.dueSoonBadge || 'Due Soon'}
+                  </div>
                   <div className="text-xl font-bold tabular-nums text-[#111214] mt-1">
                     {expiringCount}
                   </div>
@@ -1497,7 +1690,7 @@ export default function OwnerDashboard({ user, onLogout }) {
                   </div>
                   <div className="min-w-0">
                     <div className="text-xs font-semibold text-[#111214]">
-                      6 AM Workout Reminder
+                      {uiCfg.dailyReminderTitle || 'Daily Reminder'}
                     </div>
                     <div className="text-xs text-neutral-500 font-mono">
                       {tenant?.daily_reminder_enabled
@@ -1539,13 +1732,13 @@ export default function OwnerDashboard({ user, onLogout }) {
             <>
               {/* Desktop Metric Strip */}
               <div className="hidden md:grid grid-cols-4 bg-white border border-neutral-200 rounded-xl divide-x divide-neutral-200">
-                <Metric label="Total Members" value={overview?.stats?.total ?? 0} />
+                <Metric label={`Total ${recordPlural}`} value={overview?.stats?.total ?? 0} />
                 <Metric label="Active" value={overview?.stats?.active ?? 0} tone="emerald" />
                 <Metric
-                  label="Expired"
+                  label={uiCfg.overdueBadge || 'Overdue'}
                   value={overview?.stats?.expired ?? 0}
                   tone="red"
-                  actionLabel={batchBtnLabel('expired', 'Send Expired')}
+                  actionLabel={batchBtnLabel('expired', `Send ${uiCfg.overdueBadge || 'Overdue'}`)}
                   onAction={() => handleSendGroupReminder('expired')}
                   actionDisabled={isBatchDisabled('expired', expiredCount)}
                 />
@@ -1564,7 +1757,7 @@ export default function OwnerDashboard({ user, onLogout }) {
                   <div className="flex flex-col lg:flex-row gap-3 lg:items-center lg:justify-between">
                     <input
                       type="text"
-                      placeholder="Search clients..."
+                      placeholder={uiCfg.searchPlaceholder || `Search ${recordPlural.toLowerCase()}...`}
                       value={search}
                       onChange={(e) => setSearch(e.target.value)}
                       className="px-3.5 py-2 rounded-xl sm:rounded-lg border border-neutral-300 text-sm w-full lg:w-64 focus:outline-none focus:border-[#111214]"
@@ -1575,8 +1768,11 @@ export default function OwnerDashboard({ user, onLogout }) {
                         {[
                           { id: 'all', label: `All (${clients.length})` },
                           { id: 'pending', label: `Pending (${pendingCount})` },
-                          { id: 'expiring', label: `Expiring (3d) (${expiringCount})` },
-                          { id: 'expired', label: `Expired (${expiredCount})` }
+                          {
+                            id: 'expiring',
+                            label: `${uiCfg.dueSoonBadge || 'Due Soon'} (${tenant?.reminder_days_before ?? 3}d) (${expiringCount})`
+                          },
+                          { id: 'expired', label: `${uiCfg.overdueBadge || 'Overdue'} (${expiredCount})` }
                         ].map((f) => (
                           <button
                             key={f.id}
@@ -1591,6 +1787,22 @@ export default function OwnerDashboard({ user, onLogout }) {
                           </button>
                         ))}
                       </div>
+
+                      {workflowStatuses && (
+                        <select
+                          aria-label="Filter by workflow stage"
+                          value={stageFilter}
+                          onChange={(e) => setStageFilter(e.target.value)}
+                          className="px-2.5 py-1.5 rounded-lg border border-neutral-300 bg-white text-xs font-medium text-[#111214] focus:outline-none focus:border-[#111214] cursor-pointer"
+                        >
+                          <option value="all">All Stages</option>
+                          {workflowStatuses.map((s) => (
+                            <option key={s} value={s}>
+                              {s}
+                            </option>
+                          ))}
+                        </select>
+                      )}
 
                       <select
                         aria-label="Message language"
@@ -1620,7 +1832,10 @@ export default function OwnerDashboard({ user, onLogout }) {
                           className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#111214] hover:bg-neutral-800 disabled:opacity-40 text-white text-xs font-medium cursor-pointer"
                         >
                           <Send className="w-3.5 h-3.5" />
-                          {batchBtnLabel('expiring', `Send Expiring (3d) (${expiringCount})`)}
+                          {batchBtnLabel(
+                            'expiring',
+                            `Send ${uiCfg.dueSoonBadge || 'Due Soon'} (${expiringCount})`
+                          )}
                         </button>
                       )}
 
@@ -1631,7 +1846,10 @@ export default function OwnerDashboard({ user, onLogout }) {
                           className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 disabled:opacity-40 text-white text-xs font-medium cursor-pointer"
                         >
                           <Send className="w-3.5 h-3.5" />
-                          {batchBtnLabel('expired', `Send Expired (${expiredCount})`)}
+                          {batchBtnLabel(
+                            'expired',
+                            `Send ${uiCfg.overdueBadge || 'Overdue'} (${expiredCount})`
+                          )}
                         </button>
                       )}
 
@@ -1642,26 +1860,30 @@ export default function OwnerDashboard({ user, onLogout }) {
                           className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-neutral-300 bg-white hover:bg-neutral-50 disabled:opacity-40 text-[#111214] text-xs font-medium cursor-pointer"
                         >
                           <Send className="w-3.5 h-3.5" />
-                          {batchBtnLabel('expiring', `Send Expiring (3d) (${expiringCount})`)}
+                          {batchBtnLabel(
+                            'expiring',
+                            `Send ${uiCfg.dueSoonBadge || 'Due Soon'} (${expiringCount})`
+                          )}
                         </button>
                       )}
                     </div>
                   </div>
                   <div className="text-[11px] font-mono text-slate-500 flex items-center gap-1.5">
                     <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
-                    Anti-ban protection: 4–8s random delay between members, 20s pause every 15 messages, 60s button cooldown.
+                    Anti-ban protection: 4–8s random delay between sends, 20s pause every 15 messages, 60s button cooldown.
                   </div>
                 </div>
 
-                {/* Mobile Client Cards */}
+                {/* Mobile Record Cards */}
                 <div className="md:hidden divide-y divide-neutral-100">
                   {filteredClients.length === 0 ? (
                     <div className="p-8 text-center text-xs text-neutral-500">
-                      No clients in this view.
+                      No {recordPlural.toLowerCase()} in this view.
                     </div>
                   ) : (
                     filteredClients.map((c) => {
                       const isExpired = c.expiry_date < today;
+                      const extraEntries = getExtraEntries(c);
                       return (
                         <div key={c.id} className="p-4 space-y-3">
                           <div className="flex items-center gap-3">
@@ -1685,7 +1907,7 @@ export default function OwnerDashboard({ user, onLogout }) {
                                   )}
                                   {c.opt_in === 0 && (
                                     <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-neutral-100 text-neutral-500 shrink-0">
-                                      6 AM Off
+                                      Daily Off
                                     </span>
                                   )}
                                 </div>
@@ -1700,19 +1922,47 @@ export default function OwnerDashboard({ user, onLogout }) {
                                 </span>
                               </div>
                               <div className="flex items-center justify-between text-xs text-neutral-500 mt-0.5">
-                                <span className="font-mono tabular-nums">{c.phone}</span>
+                                <span className="font-mono tabular-nums">
+                                  {c.phone} · {c.plan} (₹{c.amount})
+                                </span>
                                 <span className={`font-mono ${isExpired ? 'text-red-600 font-medium' : ''}`}>
-                                  {isExpired ? `Expired ${c.expiry_date}` : `Exp ${c.expiry_date}`}
+                                  {dueDateLabel}: {c.expiry_date}
                                 </span>
                               </div>
+                              {(workflowStatuses || extraEntries.length > 0) && (
+                                <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
+                                  {workflowStatuses && (
+                                    <select
+                                      aria-label={`Stage for ${c.name}`}
+                                      value={c.workflow_status || workflowStatuses[0]}
+                                      onChange={(e) => handleQuickStageChange(c, e.target.value)}
+                                      className="text-[11px] font-semibold px-2 py-0.5 rounded-md border border-indigo-200 bg-indigo-50 text-indigo-700"
+                                    >
+                                      {workflowStatuses.map((st) => (
+                                        <option key={st} value={st}>
+                                          {st}
+                                        </option>
+                                      ))}
+                                    </select>
+                                  )}
+                                  {extraEntries.map((item) => (
+                                    <span
+                                      key={item.key}
+                                      className="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-700"
+                                    >
+                                      {item.label}: {item.value}
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
                             </div>
                           </div>
 
-                          <div className="flex items-center gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
                             <button
                               onClick={() => openEditClientModal(c)}
                               className="p-2 rounded-xl border border-neutral-200 bg-white text-neutral-700"
-                              title="Edit client"
+                              title={`Edit ${recordSingular}`}
                             >
                               <Pencil className="w-4 h-4" />
                             </button>
@@ -1732,6 +1982,15 @@ export default function OwnerDashboard({ user, onLogout }) {
                                 </span>
                               )}
                             </button>
+                            {workflowStatuses && (
+                              <button
+                                onClick={() => openStageModal(c)}
+                                className="flex-1 py-2 rounded-xl border border-indigo-200 bg-indigo-50 text-xs font-medium text-indigo-700 flex items-center justify-center gap-1"
+                              >
+                                <Send className="w-3.5 h-3.5" />
+                                {uiCfg.readyActionLabel || 'Ready Notify'}
+                              </button>
+                            )}
                             <button
                               onClick={() => openRemindModal(c)}
                               className="flex-1 py-2 rounded-xl border border-neutral-200 bg-neutral-50 text-xs font-medium text-[#111214] flex items-center justify-center gap-1.5"
@@ -1740,7 +1999,7 @@ export default function OwnerDashboard({ user, onLogout }) {
                               {c.paid_status === 'Pending'
                                 ? 'Send Pending'
                                 : isExpired
-                                  ? 'Send Expired'
+                                  ? `Send ${uiCfg.overdueBadge || 'Overdue'}`
                                   : 'Remind'}
                             </button>
                             <button
@@ -1767,18 +2026,20 @@ export default function OwnerDashboard({ user, onLogout }) {
                 <div className="hidden md:block">
                   {filteredClients.length === 0 ? (
                     <div className="p-12 text-center text-xs text-neutral-500">
-                      No clients in this view. Click <strong>Add Client</strong> to register a member.
+                      No {recordPlural.toLowerCase()} in this view. Click{' '}
+                      <strong>{uiCfg.addButtonLabel || `Add ${recordSingular}`}</strong> to add one.
                     </div>
                   ) : (
                     <div className="overflow-x-auto">
                       <table className="w-full text-sm text-left">
                         <thead className="bg-neutral-50/80 text-[11px] font-medium uppercase tracking-wider text-neutral-500 border-b border-neutral-200">
                           <tr>
-                            <th className="px-5 py-2.5">Member</th>
-                            <th className="px-5 py-2.5">Plan</th>
-                            <th className="px-5 py-2.5">Fee</th>
-                            <th className="px-5 py-2.5">Expiry</th>
-                            <th className="px-5 py-2.5">Status</th>
+                            <th className="px-5 py-2.5">{recordSingular}</th>
+                            <th className="px-5 py-2.5">{serviceLabel}</th>
+                            {workflowStatuses && <th className="px-5 py-2.5">Stage</th>}
+                            <th className="px-5 py-2.5">Amount</th>
+                            <th className="px-5 py-2.5">{dueDateLabel}</th>
+                            <th className="px-5 py-2.5">Payment</th>
                             <th className="px-5 py-2.5">Reminded</th>
                             <th className="px-5 py-2.5 text-right">Action</th>
                           </tr>
@@ -1786,6 +2047,7 @@ export default function OwnerDashboard({ user, onLogout }) {
                         <tbody className="divide-y divide-neutral-100">
                           {filteredClients.map((c) => {
                             const isExpired = c.expiry_date < today;
+                            const extraEntries = getExtraEntries(c);
                             return (
                               <tr key={c.id} className="hover:bg-neutral-50/60">
                                 <td className="px-5 py-3">
@@ -1814,7 +2076,37 @@ export default function OwnerDashboard({ user, onLogout }) {
                                     {c.phone}
                                   </div>
                                 </td>
-                                <td className="px-5 py-3 text-xs text-neutral-700">{c.plan}</td>
+                                <td className="px-5 py-3 text-xs text-neutral-700">
+                                  <div className="font-medium text-neutral-800">{c.plan}</div>
+                                  {extraEntries.length > 0 && (
+                                    <div className="flex flex-wrap gap-1 mt-1">
+                                      {extraEntries.map((item) => (
+                                        <span
+                                          key={item.key}
+                                          className="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-600"
+                                        >
+                                          {item.label}: {item.value}
+                                        </span>
+                                      ))}
+                                    </div>
+                                  )}
+                                </td>
+                                {workflowStatuses && (
+                                  <td className="px-5 py-3 text-xs">
+                                    <select
+                                      aria-label={`Stage for ${c.name}`}
+                                      value={c.workflow_status || workflowStatuses[0]}
+                                      onChange={(e) => handleQuickStageChange(c, e.target.value)}
+                                      className="px-2 py-1 rounded-lg border border-indigo-200 bg-indigo-50/70 text-xs font-semibold text-indigo-800 cursor-pointer"
+                                    >
+                                      {workflowStatuses.map((st) => (
+                                        <option key={st} value={st}>
+                                          {st}
+                                        </option>
+                                      ))}
+                                    </select>
+                                  </td>
+                                )}
                                 <td className="px-5 py-3 text-xs font-mono tabular-nums text-neutral-800">
                                   ₹{c.amount}
                                 </td>
@@ -1832,7 +2124,7 @@ export default function OwnerDashboard({ user, onLogout }) {
                                         onClick={() => openRemindModal(c, 'expired')}
                                         className="text-[11px] font-medium px-2 py-0.5 rounded border border-red-200 bg-red-50 text-red-700 hover:bg-red-100 cursor-pointer"
                                       >
-                                        Send Expired
+                                        Send {uiCfg.overdueBadge || 'Overdue'}
                                       </button>
                                     )}
                                   </div>
@@ -1879,6 +2171,15 @@ export default function OwnerDashboard({ user, onLogout }) {
                                     <Pencil className="w-3 h-3" />
                                     Edit
                                   </button>
+                                  {workflowStatuses && (
+                                    <button
+                                      onClick={() => openStageModal(c)}
+                                      className="inline-flex items-center gap-1 text-xs font-medium px-2.5 py-1 rounded-md border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 transition cursor-pointer"
+                                    >
+                                      <Send className="w-3 h-3" />
+                                      {uiCfg.readyActionLabel || 'Ready Notify'}
+                                    </button>
+                                  )}
                                   <button
                                     onClick={() => openRemindModal(c)}
                                     className="inline-flex items-center gap-1 text-xs font-medium px-2.5 py-1 rounded-md border border-neutral-200 bg-neutral-50 hover:bg-neutral-100 text-neutral-700 transition cursor-pointer"
@@ -1910,13 +2211,13 @@ export default function OwnerDashboard({ user, onLogout }) {
                 </div>
               </div>
 
-              {/* Mobile Prominent Add Client CTA */}
+              {/* Mobile Prominent Add Record CTA */}
               <button
                 onClick={openAddClientModal}
                 className="sm:hidden w-full py-3 rounded-2xl bg-[#111214] text-white text-sm font-semibold flex items-center justify-center gap-2 shadow-sm cursor-pointer"
               >
                 <Plus className="w-4 h-4" />
-                Add Client
+                {uiCfg.addButtonLabel || `Add ${recordSingular}`}
               </button>
             </>
           )}
@@ -2031,7 +2332,7 @@ export default function OwnerDashboard({ user, onLogout }) {
             </div>
           )}
 
-          {/* 6 AM REMINDERS & SETTINGS TAB */}
+          {/* REMINDERS & TEMPLATE EDITOR TAB */}
           {tab === 'reminders' && settingsForm && (
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
               <form
@@ -2041,10 +2342,10 @@ export default function OwnerDashboard({ user, onLogout }) {
                 <div className="flex items-center justify-between border-b border-neutral-100 pb-4">
                   <div>
                     <h2 className="text-base font-semibold text-[#111214]">
-                      Daily Gym Attendance Reminder
+                      {uiCfg.dailyReminderTitle || 'Daily Reminder'}
                     </h2>
                     <p className="text-xs text-neutral-500">
-                      Asks active members to come to the gym regularly (default 06:00 AM IST).
+                      {uiCfg.dailyReminderSubtitle || 'Automated daily WhatsApp messages (IST).'}
                     </p>
                   </div>
                   <label className="inline-flex items-center gap-2 text-xs font-medium text-neutral-700 cursor-pointer shrink-0">
@@ -2070,13 +2371,16 @@ export default function OwnerDashboard({ user, onLogout }) {
                       onChange={(e) => {
                         const lang = e.target.value;
                         setMessageLanguage(lang);
-                        setSettingsForm({
-                          ...settingsForm,
+                        setSettingsForm((prev) => ({
+                          ...prev,
                           messageLanguage: lang,
-                          dailyCheckinTemplate: LANG_TEMPLATES[lang].daily_checkin,
-                          expiryTemplate: LANG_TEMPLATES[lang].expiring,
-                          paidTemplate: LANG_TEMPLATES[lang].paid
-                        });
+                          dailyCheckinTemplate: getPresetTemplate(activePreset.key, 'daily_checkin', lang),
+                          readyTemplate: getPresetTemplate(activePreset.key, 'ready_alert', lang),
+                          expiryTemplate: getPresetTemplate(activePreset.key, 'expiring', lang),
+                          pendingTemplate: getPresetTemplate(activePreset.key, 'pending', lang),
+                          expiredTemplate: getPresetTemplate(activePreset.key, 'expired', lang),
+                          paidTemplate: getPresetTemplate(activePreset.key, 'paid', lang)
+                        }));
                       }}
                       className="w-full px-3 py-2 rounded-xl border border-neutral-300 text-sm bg-white focus:outline-none focus:border-[#111214]"
                     >
@@ -2098,7 +2402,7 @@ export default function OwnerDashboard({ user, onLogout }) {
                       className="w-full px-3 py-2 rounded-xl border border-neutral-300 text-sm font-mono focus:outline-none focus:border-[#111214]"
                     />
                     <div className="flex gap-1.5 mt-2">
-                      {['06:00', '07:00', '08:00', '09:00'].map((t) => (
+                      {['06:00', '08:00', '10:00', '18:00'].map((t) => (
                         <button
                           key={t}
                           type="button"
@@ -2117,7 +2421,7 @@ export default function OwnerDashboard({ user, onLogout }) {
 
                   <div>
                     <label className="block text-xs font-medium text-neutral-700 mb-1">
-                      Days Before Expiry
+                      Days Before {dueDateLabel}
                     </label>
                     <input
                       type="number"
@@ -2134,7 +2438,7 @@ export default function OwnerDashboard({ user, onLogout }) {
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <Input
-                    label="Represented Gym Name"
+                    label="Business / Shop Name"
                     value={settingsForm.gymName}
                     onChange={(v) => setSettingsForm({ ...settingsForm, gymName: v })}
                     required
@@ -2148,17 +2452,58 @@ export default function OwnerDashboard({ user, onLogout }) {
                   />
                 </div>
 
+                <div className="flex items-center justify-between pt-1">
+                  <div className="text-[11px] font-mono text-neutral-500 flex flex-wrap gap-1.5">
+                    <span>Placeholders:</span>
+                    {[
+                      '{{name}}',
+                      '{{plan}}',
+                      '{{service}}',
+                      '{{expiry}}',
+                      '{{due_date}}',
+                      '{{amount}}',
+                      '{{shop}}',
+                      ...extraFields.map((f) => `{{extra.${f.key}}}`)
+                    ].map((ph) => (
+                      <span
+                        key={ph}
+                        className="px-1.5 py-0.5 rounded bg-neutral-100 text-neutral-700"
+                      >
+                        {ph}
+                      </span>
+                    ))}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const lang = settingsForm.messageLanguage;
+                      setSettingsForm((prev) => ({
+                        ...prev,
+                        dailyCheckinTemplate: getPresetTemplate(activePreset.key, 'daily_checkin', lang),
+                        readyTemplate: getPresetTemplate(activePreset.key, 'ready_alert', lang),
+                        expiryTemplate: getPresetTemplate(activePreset.key, 'expiring', lang),
+                        pendingTemplate: getPresetTemplate(activePreset.key, 'pending', lang),
+                        expiredTemplate: getPresetTemplate(activePreset.key, 'expired', lang),
+                        paidTemplate: getPresetTemplate(activePreset.key, 'paid', lang)
+                      }));
+                    }}
+                    className="text-[11px] font-semibold text-indigo-600 hover:underline shrink-0 ml-2 cursor-pointer"
+                  >
+                    Reset to Preset Defaults
+                  </button>
+                </div>
+
                 <div>
                   <div className="flex items-center justify-between mb-1">
                     <label className="block text-xs font-medium text-neutral-700">
-                      6 AM Daily Gym Reminder Template (for Active Members)
+                      Daily Check-In / Status Reminder Template
                     </label>
                     <span className="text-[11px] font-mono text-neutral-400">
-                      {settingsForm.dailyCheckinTemplate.length}/500
+                      {(settingsForm.dailyCheckinTemplate || '').length}/500
                     </span>
                   </div>
                   <textarea
-                    rows={3}
+                    rows={2}
                     maxLength={500}
                     value={settingsForm.dailyCheckinTemplate}
                     onChange={(e) =>
@@ -2166,37 +2511,78 @@ export default function OwnerDashboard({ user, onLogout }) {
                     }
                     className="w-full px-3.5 py-2 rounded-xl border border-neutral-300 text-sm focus:outline-none focus:border-[#111214]"
                   />
-                  <p className="text-[11px] font-mono text-neutral-400 mt-1">
-                    {'{{name}} {{plan}} {{expiry}} {{amount}} {{gym}}'}
-                  </p>
                 </div>
 
                 <div>
                   <label className="block text-xs font-medium text-neutral-700 mb-1">
-                    Expiring (3d) Renewal Template
+                    Stage / Ready Alert Template ({uiCfg.readyActionLabel || 'Ready Notify'})
                   </label>
                   <textarea
-                    rows={3}
-                    value={settingsForm.expiryTemplate}
+                    rows={2}
+                    value={settingsForm.readyTemplate}
                     onChange={(e) =>
-                      setSettingsForm({ ...settingsForm, expiryTemplate: e.target.value })
+                      setSettingsForm({ ...settingsForm, readyTemplate: e.target.value })
                     }
                     className="w-full px-3.5 py-2 rounded-xl border border-neutral-300 text-sm focus:outline-none focus:border-[#111214]"
                   />
                 </div>
 
-                <div>
-                  <label className="block text-xs font-medium text-neutral-700 mb-1">
-                    Paid Confirmation Template
-                  </label>
-                  <textarea
-                    rows={3}
-                    value={settingsForm.paidTemplate}
-                    onChange={(e) =>
-                      setSettingsForm({ ...settingsForm, paidTemplate: e.target.value })
-                    }
-                    className="w-full px-3.5 py-2 rounded-xl border border-neutral-300 text-sm focus:outline-none focus:border-[#111214]"
-                  />
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-xs font-medium text-neutral-700 mb-1">
+                      {uiCfg.dueSoonBadge || 'Due Soon'} ({settingsForm.reminderDaysBefore}d) Template
+                    </label>
+                    <textarea
+                      rows={3}
+                      value={settingsForm.expiryTemplate}
+                      onChange={(e) =>
+                        setSettingsForm({ ...settingsForm, expiryTemplate: e.target.value })
+                      }
+                      className="w-full px-3.5 py-2 rounded-xl border border-neutral-300 text-sm focus:outline-none focus:border-[#111214]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-neutral-700 mb-1">
+                      Pending Payment / Balance Template
+                    </label>
+                    <textarea
+                      rows={3}
+                      value={settingsForm.pendingTemplate}
+                      onChange={(e) =>
+                        setSettingsForm({ ...settingsForm, pendingTemplate: e.target.value })
+                      }
+                      className="w-full px-3.5 py-2 rounded-xl border border-neutral-300 text-sm focus:outline-none focus:border-[#111214]"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-xs font-medium text-neutral-700 mb-1">
+                      {uiCfg.overdueBadge || 'Overdue'} Reminder Template
+                    </label>
+                    <textarea
+                      rows={3}
+                      value={settingsForm.expiredTemplate}
+                      onChange={(e) =>
+                        setSettingsForm({ ...settingsForm, expiredTemplate: e.target.value })
+                      }
+                      className="w-full px-3.5 py-2 rounded-xl border border-neutral-300 text-sm focus:outline-none focus:border-[#111214]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-neutral-700 mb-1">
+                      Paid Receipt Confirmation Template
+                    </label>
+                    <textarea
+                      rows={3}
+                      value={settingsForm.paidTemplate}
+                      onChange={(e) =>
+                        setSettingsForm({ ...settingsForm, paidTemplate: e.target.value })
+                      }
+                      className="w-full px-3.5 py-2 rounded-xl border border-neutral-300 text-sm focus:outline-none focus:border-[#111214]"
+                    />
+                  </div>
                 </div>
 
                 <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-neutral-100">
@@ -2236,9 +2622,9 @@ export default function OwnerDashboard({ user, onLogout }) {
                       </div>
                     )}
                     <div className="min-w-0">
-                      <h3 className="text-sm font-semibold text-[#111214]">Gym Logo</h3>
+                      <h3 className="text-sm font-semibold text-[#111214]">Shop Logo</h3>
                       <p className="text-[11px] text-neutral-500 truncate">
-                        Shown on your gym workspace badge
+                        Shown on your shop workspace badge
                       </p>
                     </div>
                   </div>
@@ -2294,7 +2680,7 @@ export default function OwnerDashboard({ user, onLogout }) {
                 {/* Live WhatsApp Message Preview */}
                 <div className="bg-[#EFEAE2] rounded-2xl sm:rounded-xl border border-neutral-200 p-4">
                   <div className="text-[10px] font-mono uppercase tracking-wider text-neutral-500 mb-2">
-                    6 AM WhatsApp Preview ({settingsForm.dailyReminderTime} IST)
+                    Daily WhatsApp Preview ({settingsForm.dailyReminderTime} IST)
                   </div>
                   <div className="bg-white rounded-xl p-2.5 max-w-xs border border-black/5 shadow-xs space-y-2">
                     {headerImageUrl && (
@@ -2305,13 +2691,13 @@ export default function OwnerDashboard({ user, onLogout }) {
                       />
                     )}
                     <p className="text-xs text-neutral-800 leading-relaxed whitespace-pre-wrap">
-                      {renderPreview(settingsForm.dailyCheckinTemplate, {
-                        name: 'Riya Sharma',
-                        plan: 'Monthly',
-                        expiry: addDaysIso(today, settingsForm.reminderDaysBefore),
-                        amount: '1500',
-                        gym: settingsForm.gymName || tenant?.gym_name || 'Your Gym'
-                      })}
+                      {renderPreview(
+                        settingsForm.dailyCheckinTemplate,
+                        buildTemplateVars(
+                          { ...tenant, gym_name: settingsForm.gymName || tenant?.gym_name },
+                          sampleRecord
+                        )
+                      )}
                     </p>
                     <div className="text-[10px] text-neutral-400 text-right font-mono">
                       {settingsForm.dailyReminderTime}
@@ -2337,37 +2723,34 @@ export default function OwnerDashboard({ user, onLogout }) {
             </div>
           )}
 
-          {/* DELIVERY LOGS TAB */}
           {/* DAILY BUSINESS REPORTS TAB */}
           {tab === 'reports' && (
             <div className="space-y-5">
-              {!dailyReportData?.metaConfigured && (
-                waState.status === 'connected' ? (
-                  <div className="rounded-2xl bg-emerald-50 border border-emerald-200 px-4 py-3 flex items-center gap-2.5 text-xs text-emerald-900">
-                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+              {waState.status === 'connected' ? (
+                <div className="rounded-2xl bg-emerald-50 border border-emerald-200 px-4 py-3 flex items-center gap-2.5 text-xs text-emerald-900">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                  <div>
+                    <span className="font-semibold">WhatsApp Web Connected (+{waState.phone}):</span>{' '}
+                    Daily business reports will be sent automatically via your WhatsApp Web session at 10:00 PM IST.
+                  </div>
+                </div>
+              ) : (
+                <div className="rounded-2xl bg-amber-50 border border-amber-200 px-4 py-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs text-amber-900">
+                  <div className="flex items-start gap-2.5">
+                    <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
                     <div>
-                      <span className="font-semibold">WhatsApp Web Connected (+{waState.phone}):</span>{' '}
-                      Daily business reports will be sent automatically via your WhatsApp Web session at 10:00 PM IST.
+                      <span className="font-semibold">WhatsApp Web not linked:</span>{' '}
+                      Link your shop&apos;s WhatsApp Web session via QR code to send automated 10:00 PM IST daily business reports.
                     </div>
                   </div>
-                ) : (
-                  <div className="rounded-2xl bg-amber-50 border border-amber-200 px-4 py-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs text-amber-900">
-                    <div className="flex items-start gap-2.5">
-                      <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-                      <div>
-                        <span className="font-semibold">WhatsApp Web not linked:</span>{' '}
-                        Link your gym&apos;s WhatsApp Web session (or ask Super Admin to add Meta Cloud API credentials) to send daily 10:00 PM IST reports.
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => setTab('whatsapp')}
-                      className="text-xs font-semibold text-amber-950 underline shrink-0 cursor-pointer text-left"
-                    >
-                      Link WhatsApp Web
-                    </button>
-                  </div>
-                )
+                  <button
+                    type="button"
+                    onClick={() => setTab('whatsapp')}
+                    className="text-xs font-semibold text-amber-950 underline shrink-0 cursor-pointer text-left"
+                  >
+                    Link WhatsApp Web
+                  </button>
+                </div>
               )}
 
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
@@ -2420,7 +2803,7 @@ export default function OwnerDashboard({ user, onLogout }) {
                         className="w-full px-3.5 py-2.5 rounded-xl border border-neutral-300 text-sm font-mono focus:outline-none focus:border-[#111214]"
                       />
                       <p className="text-[11px] text-neutral-400 mt-1">
-                        Delivered exclusively to this number at 10:00 PM IST via WhatsApp Web (or Meta Cloud API if configured).
+                        Delivered exclusively to this number at 10:00 PM IST via your connected WhatsApp Web session.
                       </p>
                     </div>
 
@@ -2454,44 +2837,58 @@ export default function OwnerDashboard({ user, onLogout }) {
                       </div>
                       <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-xs">
                         <div className="rounded-xl bg-slate-50 border border-slate-100 p-2.5">
-                          <div className="text-[11px] text-slate-500">Total Members</div>
+                          <div className="text-[11px] text-slate-500">
+                            {reportLabels.totalRecords || `Total ${recordPlural}`}
+                          </div>
                           <div className="text-base font-bold tabular-nums text-slate-900">
                             {dailyReportData.livePreview.totalMembers}
                           </div>
                         </div>
                         <div className="rounded-xl bg-emerald-50 border border-emerald-100 p-2.5">
-                          <div className="text-[11px] text-emerald-700">Paid Today</div>
+                          <div className="text-[11px] text-emerald-700">
+                            {reportLabels.paidToday || 'Paid Today'}
+                          </div>
                           <div className="text-base font-bold tabular-nums text-emerald-800">
                             {dailyReportData.livePreview.paidToday}
                           </div>
                         </div>
                         <div className="rounded-xl bg-amber-50 border border-amber-100 p-2.5">
-                          <div className="text-[11px] text-amber-700">Pending</div>
+                          <div className="text-[11px] text-amber-700">
+                            {reportLabels.pendingPayments || 'Pending'}
+                          </div>
                           <div className="text-base font-bold tabular-nums text-amber-800">
                             {dailyReportData.livePreview.pendingPayments}
                           </div>
                         </div>
                         <div className="rounded-xl bg-orange-50 border border-orange-100 p-2.5">
-                          <div className="text-[11px] text-orange-700">Unpaid</div>
+                          <div className="text-[11px] text-orange-700">
+                            {reportLabels.unpaidRecords || 'Unpaid'}
+                          </div>
                           <div className="text-base font-bold tabular-nums text-orange-800">
                             {dailyReportData.livePreview.unpaidMembers}
                           </div>
                         </div>
                         <div className="rounded-xl bg-indigo-50 border border-indigo-100 p-2.5">
-                          <div className="text-[11px] text-indigo-700">Expiring 7d</div>
+                          <div className="text-[11px] text-indigo-700">
+                            {uiCfg.dueSoonBadge || 'Due Soon'} 7d
+                          </div>
                           <div className="text-base font-bold tabular-nums text-indigo-800">
                             {dailyReportData.livePreview.expiringMemberships}
                           </div>
                         </div>
                         <div className="rounded-xl bg-red-50 border border-red-100 p-2.5">
-                          <div className="text-[11px] text-red-700">Expired</div>
+                          <div className="text-[11px] text-red-700">
+                            {uiCfg.overdueBadge || 'Overdue'}
+                          </div>
                           <div className="text-base font-bold tabular-nums text-red-800">
                             {dailyReportData.livePreview.expiredMemberships}
                           </div>
                         </div>
                       </div>
                       <div className="rounded-xl bg-[#111214] text-white px-4 py-3 flex items-center justify-between">
-                        <span className="text-xs text-neutral-300">Today&apos;s Collection</span>
+                        <span className="text-xs text-neutral-300">
+                          {reportLabels.todaysCollection || "Today's Collection"}
+                        </span>
                         <span className="text-lg font-bold tabular-nums">
                           ₹{Number(dailyReportData.livePreview.todaysCollection || 0).toLocaleString('en-IN')}
                         </span>
@@ -2575,7 +2972,7 @@ export default function OwnerDashboard({ user, onLogout }) {
                                   {rep.status === 'sent' ? 'Delivered' : 'Failed'}
                                 </span>
                                 <div className="text-[10px] text-neutral-500 mt-0.5">
-                                  via {rep.provider === 'whatsapp_web' ? 'WhatsApp Web' : 'Meta Cloud API'}
+                                  via WhatsApp Web
                                 </div>
                                 {rep.error && (
                                   <div className="text-[11px] text-red-600 mt-0.5 max-w-[180px]">
@@ -2683,8 +3080,8 @@ export default function OwnerDashboard({ user, onLogout }) {
       <nav className="md:hidden fixed bottom-0 left-0 right-0 bg-white border-t border-neutral-200 grid grid-cols-5 h-16 z-30">
         {[
           { id: 'home', label: 'Home', icon: Home },
-          { id: 'clients', label: 'Clients', icon: Users },
-          { id: 'reminders', label: '6 AM', icon: Clock },
+          { id: 'clients', label: recordPlural, icon: Users },
+          { id: 'reminders', label: 'Templates', icon: Clock },
           { id: 'reports', label: 'Reports', icon: BarChart3 },
           { id: 'whatsapp', label: 'WhatsApp', icon: QrCode }
         ].map((item) => {
@@ -2764,10 +3161,10 @@ export default function OwnerDashboard({ user, onLogout }) {
                   </span>
                   <span className="text-xs font-medium text-[#111B21] truncate">
                     {chatModalClient.paid_status === 'Paid'
-                      ? `Paid · Exp ${chatModalClient.expiry_date}`
+                      ? `Paid · ${dueDateLabel}: ${chatModalClient.expiry_date}`
                       : chatMessages.some((m) => m.direction === 'inbound' && m.paymentSignal)
-                        ? 'Member replied about payment!'
-                        : `Exp ${chatModalClient.expiry_date} · No paid reply yet`}
+                        ? 'Payment reply detected!'
+                        : `${dueDateLabel}: ${chatModalClient.expiry_date} · No paid reply yet`}
                   </span>
                 </div>
               </div>
@@ -2808,7 +3205,7 @@ export default function OwnerDashboard({ user, onLogout }) {
                     No WhatsApp chat messages recorded yet with {chatModalClient.name}.
                   </p>
                   <p className="text-[11px] text-[#667781]">
-                    Incoming member replies &amp; payment screenshots appear here automatically when WhatsApp Web is connected.
+                    Incoming replies &amp; payment screenshots appear here automatically when WhatsApp Web is connected.
                   </p>
                 </div>
               ) : (
@@ -2901,8 +3298,8 @@ export default function OwnerDashboard({ user, onLogout }) {
               {reportPreviewModal.message_body}
             </pre>
             <div className="text-[11px] text-neutral-500">
-              Status: <strong>{reportPreviewModal.status}</strong> · Provider:{' '}
-              <strong>{reportPreviewModal.provider}</strong>
+              Status: <strong>{reportPreviewModal.status}</strong> · Delivery:{' '}
+              <strong>WhatsApp Web</strong>
               {reportPreviewModal.error ? ` · Error: ${reportPreviewModal.error}` : ''}
             </div>
             <div className="flex justify-end">
@@ -2920,50 +3317,143 @@ export default function OwnerDashboard({ user, onLogout }) {
 
       {showAddClient && (
         <Modal
-          title={editingClient ? `Edit Client — ${editingClient.name}` : 'Add Client'}
+          title={
+            editingClient
+              ? `Edit ${recordSingular} — ${editingClient.name}`
+              : uiCfg.addButtonLabel || `Add ${recordSingular}`
+          }
           onClose={() => {
             setShowAddClient(false);
             setEditingClient(null);
           }}
         >
           <form onSubmit={handleSaveClient} className="space-y-3">
-            <Input label="Name" value={clientForm.name} onChange={(v) => setClientForm({ ...clientForm, name: v })} required />
-            <Input label="Phone (with 91)" type="tel" value={clientForm.phone} onChange={(v) => setClientForm({ ...clientForm, phone: v })} placeholder="e.g. 919876543210" required />
+            <Input
+              label={`${recordSingular} / Customer Name`}
+              value={clientForm.name}
+              onChange={(v) => setClientForm({ ...clientForm, name: v })}
+              required
+            />
+            <Input
+              label="Phone (with 91)"
+              type="tel"
+              value={clientForm.phone}
+              onChange={(v) => setClientForm({ ...clientForm, phone: v })}
+              placeholder="e.g. 919876543210"
+              required
+            />
             <div className="grid grid-cols-2 gap-3">
               <div>
-                <label className="block text-xs font-medium text-neutral-700 mb-1">Plan</label>
+                <label className="block text-xs font-medium text-neutral-700 mb-1">
+                  {serviceLabel}
+                </label>
                 <select
                   value={clientForm.plan}
                   onChange={(e) => setClientForm({ ...clientForm, plan: e.target.value })}
                   className="w-full px-3 py-2.5 rounded-xl border border-neutral-300 text-sm bg-white"
                 >
-                  <option>Monthly</option>
-                  <option>Quarterly</option>
-                  <option>Annual</option>
+                  {(serviceOptions.includes(clientForm.plan)
+                    ? serviceOptions
+                    : [...serviceOptions, clientForm.plan]
+                  ).map((opt) => (
+                    <option key={opt} value={opt}>
+                      {opt}
+                    </option>
+                  ))}
                 </select>
               </div>
-              <Input label="Amount (₹)" type="number" value={clientForm.amount} onChange={(v) => setClientForm({ ...clientForm, amount: v })} required />
+              <Input
+                label="Amount (₹)"
+                type="number"
+                value={clientForm.amount}
+                onChange={(v) => setClientForm({ ...clientForm, amount: v })}
+                required
+              />
             </div>
             <div className="grid grid-cols-2 gap-3">
-              <Input label="Start Date" type="date" value={clientForm.startDate} onChange={(v) => setClientForm({ ...clientForm, startDate: v })} required />
-              <Input label="Expiry Date" type="date" value={clientForm.expiryDate} onChange={(v) => setClientForm({ ...clientForm, expiryDate: v })} required />
+              <Input
+                label={startDateLabel}
+                type="date"
+                value={clientForm.startDate}
+                onChange={(v) => setClientForm({ ...clientForm, startDate: v })}
+                required
+              />
+              <Input
+                label={dueDateLabel}
+                type="date"
+                value={clientForm.expiryDate}
+                onChange={(v) => setClientForm({ ...clientForm, expiryDate: v })}
+                required
+              />
             </div>
-            <div>
-              <label className="block text-xs font-medium text-neutral-700 mb-1">Payment Status</label>
-              <select
-                value={clientForm.paidStatus}
-                onChange={(e) => setClientForm({ ...clientForm, paidStatus: e.target.value })}
-                className="w-full px-3 py-2.5 rounded-xl border border-neutral-300 text-sm bg-white"
-              >
-                <option value="Pending">Pending</option>
-                <option value="Paid">Paid</option>
-              </select>
+            <div className={`grid ${workflowStatuses ? 'grid-cols-2' : 'grid-cols-1'} gap-3`}>
+              {workflowStatuses && (
+                <div>
+                  <label className="block text-xs font-medium text-neutral-700 mb-1">
+                    Workflow Stage
+                  </label>
+                  <select
+                    value={clientForm.workflowStatus || workflowStatuses[0]}
+                    onChange={(e) => setClientForm({ ...clientForm, workflowStatus: e.target.value })}
+                    className="w-full px-3 py-2.5 rounded-xl border border-neutral-300 text-sm bg-white"
+                  >
+                    {workflowStatuses.map((st) => (
+                      <option key={st} value={st}>
+                        {st}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+              <div>
+                <label className="block text-xs font-medium text-neutral-700 mb-1">
+                  Payment Status
+                </label>
+                <select
+                  value={clientForm.paidStatus}
+                  onChange={(e) => setClientForm({ ...clientForm, paidStatus: e.target.value })}
+                  className="w-full px-3 py-2.5 rounded-xl border border-neutral-300 text-sm bg-white"
+                >
+                  <option value="Pending">Pending</option>
+                  <option value="Paid">Paid</option>
+                </select>
+              </div>
             </div>
+
+            {extraFields.length > 0 && (
+              <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3 space-y-2.5">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                  {activePreset.label} Details
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  {extraFields.map((field) => (
+                    <Input
+                      key={field.key}
+                      label={field.label}
+                      type={field.type || 'text'}
+                      placeholder={field.placeholder || ''}
+                      value={clientForm.extraData?.[field.key] ?? ''}
+                      onChange={(val) =>
+                        setClientForm((prev) => ({
+                          ...prev,
+                          extraData: { ...(prev.extraData || {}), [field.key]: val }
+                        }))
+                      }
+                    />
+                  ))}
+                </div>
+              </div>
+            )}
+
             <div className="rounded-xl bg-slate-50 border border-slate-200 p-3 flex items-center justify-between gap-3">
               <div>
-                <div className="text-xs font-semibold text-slate-900">Daily Reminder (6 AM)</div>
+                <div className="text-xs font-semibold text-slate-900">
+                  Daily Automated Reminder ({tenant?.daily_reminder_time || '06:00'} IST)
+                </div>
                 <div className="text-[11px] text-slate-500">
-                  {clientForm.optIn ? 'ON — receives daily & batch WhatsApp reminders' : 'OFF — excluded from daily & batch reminders'}
+                  {clientForm.optIn
+                    ? 'ON — receives daily & batch WhatsApp reminders'
+                    : 'OFF — excluded from daily & batch reminders'}
                 </div>
               </div>
               <button
@@ -2992,7 +3482,127 @@ export default function OwnerDashboard({ user, onLogout }) {
                 Cancel
               </button>
               <button type="submit" className="px-4 py-2 text-xs font-medium rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white cursor-pointer">
-                {editingClient ? 'Save Changes' : 'Save Client'}
+                {editingClient ? 'Save Changes' : `Save ${recordSingular}`}
+              </button>
+            </div>
+          </form>
+        </Modal>
+      )}
+
+      {stageModal && workflowStatuses && (
+        <Modal
+          title={`${uiCfg.readyActionLabel || 'Stage Update'} — ${stageModal.name}`}
+          subtitle={`Update ${recordSingular.toLowerCase()} stage and optionally send WhatsApp notification via WhatsApp Web.`}
+          onClose={() => setStageModal(null)}
+        >
+          <form onSubmit={handleSaveStageSubmit} className="space-y-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-medium text-neutral-700 mb-1">
+                  Target Stage
+                </label>
+                <select
+                  value={stageForm.workflowStatus}
+                  onChange={(e) => setStageForm({ ...stageForm, workflowStatus: e.target.value })}
+                  className="w-full px-3 py-2.5 rounded-xl border border-neutral-300 text-sm bg-white focus:outline-none focus:border-[#111214]"
+                >
+                  {workflowStatuses.map((st) => (
+                    <option key={st} value={st}>
+                      {st}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-neutral-700 mb-1">
+                  Language
+                </label>
+                <select
+                  value={stageForm.language}
+                  onChange={(e) => {
+                    const lang = e.target.value;
+                    setStageForm({
+                      ...stageForm,
+                      language: lang,
+                      customMessage: formatClientTemplate(stageModal, 'ready_alert', lang)
+                    });
+                  }}
+                  className="w-full px-3 py-2.5 rounded-xl border border-neutral-300 text-sm bg-white focus:outline-none focus:border-[#111214]"
+                >
+                  <option value="tanglish">Tanglish</option>
+                  <option value="english">English</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="rounded-xl bg-[#F6F6F3] border border-neutral-200 p-3.5 space-y-3">
+              <label className="flex items-center gap-2 text-xs font-semibold text-[#111214] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={stageForm.sendWhatsApp}
+                  onChange={(e) => setStageForm({ ...stageForm, sendWhatsApp: e.target.checked })}
+                  className="accent-[#111214] w-4 h-4"
+                />
+                Send WhatsApp stage / ready notification (Balance: ₹{stageModal.amount})
+              </label>
+
+              {stageForm.sendWhatsApp && (
+                <>
+                  <Input
+                    label="Recipient Phone"
+                    type="tel"
+                    value={stageForm.recipientPhone}
+                    onChange={(v) => setStageForm({ ...stageForm, recipientPhone: v })}
+                    required
+                  />
+                  <div>
+                    <label className="block text-xs font-medium text-neutral-700 mb-1">
+                      WhatsApp Message
+                    </label>
+                    <textarea
+                      rows={3}
+                      required
+                      value={stageForm.customMessage}
+                      onChange={(e) => setStageForm({ ...stageForm, customMessage: e.target.value })}
+                      className="w-full px-3.5 py-2 rounded-xl border border-neutral-300 bg-white text-sm focus:outline-none focus:border-[#111214]"
+                    />
+                  </div>
+                  {headerImageUrl && (
+                    <label className="flex items-center gap-2 text-xs text-neutral-600 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={stageForm.includeImage}
+                        onChange={(e) =>
+                          setStageForm({ ...stageForm, includeImage: e.target.checked })
+                        }
+                        className="accent-[#111214]"
+                      />
+                      Attach shop header image
+                    </label>
+                  )}
+                </>
+              )}
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setStageModal(null)}
+                className="px-3.5 py-2 text-xs font-medium rounded-xl border border-neutral-200 text-neutral-600 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={savingStage}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white cursor-pointer"
+              >
+                <Send className="w-3.5 h-3.5" />
+                {savingStage
+                  ? 'Saving...'
+                  : stageForm.sendWhatsApp
+                    ? 'Save Stage & Send'
+                    : 'Save Stage'}
               </button>
             </div>
           </form>
@@ -3005,7 +3615,7 @@ export default function OwnerDashboard({ user, onLogout }) {
           subtitle={
             paidReceipt
               ? ''
-              : 'Mark Paid and dispatch WhatsApp confirmation to the member or a custom number.'
+              : `Mark Paid and dispatch WhatsApp receipt to the ${recordSingular.toLowerCase()} or a custom number.`
           }
           onClose={() => {
             setPaidModal(null);
@@ -3073,7 +3683,32 @@ export default function OwnerDashboard({ user, onLogout }) {
                 <Input label="Amount (₹)" type="number" value={paidForm.amount} onChange={(v) => setPaidForm({ ...paidForm, amount: v })} />
               </div>
 
-              <Input label="New Expiry Date" type="date" value={paidForm.newExpiry} onChange={(v) => setPaidForm({ ...paidForm, newExpiry: v })} />
+              <div className={`grid ${workflowStatuses ? 'grid-cols-2' : 'grid-cols-1'} gap-3`}>
+                <Input
+                  label={`New ${dueDateLabel}`}
+                  type="date"
+                  value={paidForm.newExpiry}
+                  onChange={(v) => setPaidForm({ ...paidForm, newExpiry: v })}
+                />
+                {workflowStatuses && (
+                  <div>
+                    <label className="block text-xs font-medium text-neutral-700 mb-1">
+                      Workflow Stage
+                    </label>
+                    <select
+                      value={paidForm.workflowStatus}
+                      onChange={(e) => setPaidForm({ ...paidForm, workflowStatus: e.target.value })}
+                      className="w-full px-3 py-2 rounded-xl border border-neutral-300 text-sm bg-white"
+                    >
+                      {workflowStatuses.map((st) => (
+                        <option key={st} value={st}>
+                          {st}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+              </div>
 
               {paidForm.paidStatus === 'Paid' && (
                 <div className="rounded-xl bg-[#F6F6F3] border border-neutral-200 p-3.5 space-y-3">
@@ -3216,7 +3851,7 @@ export default function OwnerDashboard({ user, onLogout }) {
                   onChange={(e) => setRemindForm({ ...remindForm, includeImage: e.target.checked })}
                   className="accent-[#111214]"
                 />
-                Attach gym header image
+                Attach shop header image
               </label>
             )}
             <div className="flex justify-end gap-2 pt-3">

@@ -33,7 +33,7 @@ export default function App() {
   if (checking) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-slate-50 text-sm text-slate-500">
-        Loading GymPulse SaaS...
+        Loading Multi-Business WhatsApp SaaS...
       </div>
     );
   }

@@ -2,33 +2,14 @@ import cron from 'node-cron';
 import { db } from './db.js';
 import { sendTenantMessage } from './whatsapp.js';
 import { addDays, getIstNow, renderTemplate } from './utils.js';
+import {
+  buildTemplateVars,
+  getBusinessPreset,
+  getPresetTemplate,
+  resolveTemplateKey
+} from './businessPresets.js';
 
-export const TEMPLATES_BY_LANG = {
-  tanglish: {
-    daily_checkin:
-      'Good morning {{name}}! Daily workout miss pannadhinga—gym-ku regular-aa vaanga. See you at {{gym}} today!',
-    expiring:
-      'Hi {{name}}, unga {{plan}} membership {{expiry}} anniku mudiyudhu. Renew panna indha message-ku reply pannunga. - {{gym}}',
-    pending:
-      'Hi {{name}}, unga {{plan}} membership fee (Rs. {{amount}}) pending-la irukku. Payment mudikka indha message-ku reply pannunga. - {{gym}}',
-    expired:
-      'Hi {{name}}, unga {{plan}} membership {{expiry}} anniku expire aayiduchu. Renew panna indha message-ku reply pannunga. - {{gym}}',
-    paid:
-      'Hi {{name}}, unga {{plan}} membership payment (Rs. {{amount}}) received! New expiry: {{expiry}}. Thank you! - {{gym}}'
-  },
-  english: {
-    daily_checkin:
-      'Good morning {{name}}! Stay consistent with your workouts and hit the gym today. See you at {{gym}}!',
-    expiring:
-      'Hi {{name}}, your {{plan}} membership expires on {{expiry}}. Reply to this message to renew. - {{gym}}',
-    pending:
-      'Hi {{name}}, your {{plan}} membership fee (Rs. {{amount}}) is pending. Please reply to this message to complete payment. - {{gym}}',
-    expired:
-      'Hi {{name}}, your {{plan}} membership expired on {{expiry}}. Reply to this message to renew your plan. - {{gym}}',
-    paid:
-      'Hi {{name}}, we received your {{plan}} membership payment (Rs. {{amount}}). New expiry: {{expiry}}. Thank you! - {{gym}}'
-  }
-};
+export const TEMPLATES_BY_LANG = getBusinessPreset('gym').defaultTemplates;
 
 export const DEFAULT_PENDING_TEMPLATE = TEMPLATES_BY_LANG.tanglish.pending;
 export const DEFAULT_EXPIRED_TEMPLATE = TEMPLATES_BY_LANG.tanglish.expired;
@@ -74,15 +55,38 @@ export function clearBatchProtectionForTest(tenantId) {
 }
 
 export function pickTemplate(tenant, key, language) {
-  const lang = language === 'english' ? 'english' : language === 'tanglish' ? 'tanglish' : tenant?.message_language === 'english' ? 'english' : 'tanglish';
-  if (lang === (tenant?.message_language || 'tanglish')) {
-    if (key === 'daily_checkin' && tenant?.daily_checkin_template) return tenant.daily_checkin_template;
-    if (key === 'expiring' && (tenant?.expiry_template || tenant?.reminder_template)) {
+  const lang =
+    language === 'english'
+      ? 'english'
+      : language === 'tanglish'
+        ? 'tanglish'
+        : tenant?.message_language === 'english'
+          ? 'english'
+          : 'tanglish';
+  const resolvedKey = resolveTemplateKey(key);
+  const tenantLang = tenant?.message_language === 'english' ? 'english' : 'tanglish';
+
+  if (lang === tenantLang) {
+    if (resolvedKey === 'daily_checkin' && tenant?.daily_checkin_template) {
+      return tenant.daily_checkin_template;
+    }
+    if (resolvedKey === 'ready_alert' && tenant?.ready_template) {
+      return tenant.ready_template;
+    }
+    if (resolvedKey === 'expiring' && (tenant?.expiry_template || tenant?.reminder_template)) {
       return tenant.expiry_template || tenant.reminder_template;
     }
-    if (key === 'paid' && tenant?.paid_template) return tenant.paid_template;
+    if (resolvedKey === 'pending' && tenant?.pending_template) {
+      return tenant.pending_template;
+    }
+    if (resolvedKey === 'expired' && tenant?.expired_template) {
+      return tenant.expired_template;
+    }
+    if (resolvedKey === 'paid' && tenant?.paid_template) {
+      return tenant.paid_template;
+    }
   }
-  return TEMPLATES_BY_LANG[lang][key] || TEMPLATES_BY_LANG.tanglish[key];
+  return getPresetTemplate(tenant?.business_type, resolvedKey, lang);
 }
 
 export async function sendBatchReminders({
@@ -100,13 +104,7 @@ export async function sendBatchReminders({
 
   for (let i = 0; i < clients.length; i++) {
     const client = clients[i];
-    const text = renderTemplate(template, {
-      name: client.name,
-      plan: client.plan,
-      expiry: client.expiry_date,
-      amount: client.amount,
-      gym: tenant.gym_name
-    });
+    const text = renderTemplate(template, buildTemplateVars(tenant, client));
 
     const outcome = await sendTenantMessage({
       tenantId: tenant.id,
@@ -236,19 +234,31 @@ async function executeGuardedBatch({
 
 export async function runTenantDailyReminders(
   tenant,
-  { todayStr = null, enforceCooldown = false, delayMinMs, delayMaxMs } = {}
+  { todayStr = null, enforceCooldown = false, dedupeToday = true, delayMinMs, delayMaxMs } = {}
 ) {
   const ist = getIstNow();
   const effectiveToday = todayStr || ist.dateStr;
 
-  const clients = db
-    .prepare(
-      `SELECT * FROM clients
-       WHERE tenant_id = ?
-         AND opt_in = 1
-         AND expiry_date >= ?`
-    )
-    .all(tenant.id, effectiveToday);
+  const clients = dedupeToday
+    ? db
+        .prepare(
+          `SELECT * FROM clients
+           WHERE tenant_id = ?
+             AND opt_in = 1
+             AND expiry_date >= ?
+             AND (workflow_status IS NULL OR workflow_status NOT IN ('Delivered', 'Checked-Out', 'Completed', 'Cancelled'))
+             AND (last_reminded_date IS NULL OR last_reminded_date != ?)`
+        )
+        .all(tenant.id, effectiveToday, effectiveToday)
+    : db
+        .prepare(
+          `SELECT * FROM clients
+           WHERE tenant_id = ?
+             AND opt_in = 1
+             AND expiry_date >= ?
+             AND (workflow_status IS NULL OR workflow_status NOT IN ('Delivered', 'Checked-Out', 'Completed', 'Cancelled'))`
+        )
+        .all(tenant.id, effectiveToday);
 
   const template = pickTemplate(tenant, 'daily_checkin', tenant.message_language);
 
@@ -280,7 +290,11 @@ export async function runTenantGroupReminder(
   if (group === 'pending') {
     clients = db
       .prepare(
-        "SELECT * FROM clients WHERE tenant_id = ? AND opt_in = 1 AND paid_status = 'Pending'"
+        `SELECT * FROM clients
+         WHERE tenant_id = ?
+           AND opt_in = 1
+           AND paid_status = 'Pending'
+           AND (workflow_status IS NULL OR workflow_status != 'Cancelled')`
       )
       .all(tenant.id);
     template = customMessage || pickTemplate(tenant, 'pending', language);
@@ -288,14 +302,25 @@ export async function runTenantGroupReminder(
   } else if (group === 'expiring') {
     clients = db
       .prepare(
-        'SELECT * FROM clients WHERE tenant_id = ? AND opt_in = 1 AND expiry_date >= ? AND expiry_date <= ?'
+        `SELECT * FROM clients
+         WHERE tenant_id = ?
+           AND opt_in = 1
+           AND expiry_date >= ?
+           AND expiry_date <= ?
+           AND (workflow_status IS NULL OR workflow_status NOT IN ('Delivered', 'Checked-Out', 'Completed', 'Cancelled'))`
       )
       .all(tenant.id, todayStr, target3Days);
     template = customMessage || pickTemplate(tenant, 'expiring', language);
     messageType = 'expiring_reminder';
   } else if (group === 'expired') {
     clients = db
-      .prepare('SELECT * FROM clients WHERE tenant_id = ? AND opt_in = 1 AND expiry_date < ?')
+      .prepare(
+        `SELECT * FROM clients
+         WHERE tenant_id = ?
+           AND opt_in = 1
+           AND expiry_date < ?
+           AND (workflow_status IS NULL OR workflow_status NOT IN ('Delivered', 'Checked-Out', 'Completed', 'Cancelled'))`
+      )
       .all(tenant.id, todayStr);
     template = customMessage || pickTemplate(tenant, 'expired', language);
     messageType = 'expired_reminder';

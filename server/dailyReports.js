@@ -1,8 +1,8 @@
 import cron from 'node-cron';
 import { db } from './db.js';
-import { getMetaCloudConfig, sendMetaCloudReport } from './metaWhatsapp.js';
 import { sendTenantMessage } from './whatsapp.js';
 import { addDays, getIstNow, newId, normalizePhone } from './utils.js';
+import { getBusinessPreset } from './businessPresets.js';
 
 const activeReportLocks = new Set();
 
@@ -81,8 +81,31 @@ export function aggregateTenantDailyMetrics(
     )
     .get(tenantId, startUtc, endUtc, startUtc, endUtc);
 
+  const preset = getBusinessPreset(tenant.business_type);
+  let workflowBreakdown = null;
+  if (Array.isArray(preset.workflowStatuses) && preset.workflowStatuses.length > 0) {
+    const stageRows = db
+      .prepare(
+        `SELECT COALESCE(workflow_status, ?) AS stage, COUNT(*) AS cnt
+         FROM clients
+         WHERE tenant_id = ?
+         GROUP BY stage`
+      )
+      .all(preset.workflowStatuses[0], tenantId);
+    workflowBreakdown = {};
+    for (const s of preset.workflowStatuses) {
+      workflowBreakdown[s] = 0;
+    }
+    for (const r of stageRows) {
+      workflowBreakdown[r.stage] = Number(r.cnt || 0);
+    }
+  }
+
   return {
     gymName: tenant.gym_name,
+    businessType: preset.key,
+    businessLabel: preset.label,
+    reportLabels: preset.dailyReportLabels,
     reportDate: dateStr,
     displayDate: formatIstDisplayDate(dateStr),
     totalMembers: Number(clientStats?.total_members || 0),
@@ -92,42 +115,59 @@ export function aggregateTenantDailyMetrics(
     expiringMemberships: Number(clientStats?.expiring_memberships || 0),
     expiredMemberships: Number(clientStats?.expired_memberships || 0),
     todaysCollection:
-      Number(ledgerStats?.collected_sum || 0) + Number(legacyPaidStats?.collected_sum || 0)
+      Number(ledgerStats?.collected_sum || 0) + Number(legacyPaidStats?.collected_sum || 0),
+    workflowBreakdown
   };
 }
 
 /**
- * Format the clean professional WhatsApp business summary message.
+ * Format the clean professional WhatsApp business summary message using the business preset labels.
  */
-export function formatDailyReportMessage({ gymName, reportDate, metrics }) {
+export function formatDailyReportMessage({ gymName, businessType, reportDate, metrics }) {
+  const preset = getBusinessPreset(businessType || metrics?.businessType || 'gym');
+  const labels = preset.dailyReportLabels;
   const displayDate = metrics.displayDate || formatIstDisplayDate(reportDate);
   const collectionFormatted = `₹${Number(metrics.todaysCollection || 0).toLocaleString('en-IN')}`;
 
-  return [
-    'ROYAAL GYM PRO – DAILY REPORT',
+  const lines = [
+    labels.reportTitle,
     '',
-    `Gym Name: ${gymName}`,
+    `${labels.shopLabel}: ${gymName}`,
     `Date: ${displayDate}`,
     '',
     'DAILY SUMMARY',
     '',
-    `Total Members: ${metrics.totalMembers}`,
+    `${labels.totalRecords}: ${metrics.totalMembers}`,
     '',
-    `Paid Today: ${metrics.paidToday}`,
-    `Pending Payments: ${metrics.pendingPayments}`,
-    `Unpaid Members: ${metrics.unpaidMembers}`,
+    `${labels.paidToday}: ${metrics.paidToday}`,
+    `${labels.pendingPayments}: ${metrics.pendingPayments}`,
+    `${labels.unpaidRecords}: ${metrics.unpaidMembers}`,
     '',
-    `Membership Expiring (Next 7 Days): ${metrics.expiringMemberships}`,
-    `Expired Memberships: ${metrics.expiredMemberships}`,
-    '',
-    `Today's Collection: ${collectionFormatted}`,
+    `${labels.dueSoon}: ${metrics.expiringMemberships}`,
+    `${labels.overdue}: ${metrics.expiredMemberships}`,
+    ''
+  ];
+
+  if (metrics?.workflowBreakdown && Object.keys(metrics.workflowBreakdown).length > 0) {
+    const stageSummary = Object.entries(metrics.workflowBreakdown)
+      .map(([k, v]) => `${k}: ${v}`)
+      .join(' · ');
+    lines.push(`Stages: ${stageSummary}`, '');
+  }
+
+  lines.push(
+    `${labels.todaysCollection}: ${collectionFormatted}`,
     '',
     '----------------------------',
     '',
-    'This is your automated daily gym performance report.',
+    labels.footerNote,
     '',
-    'Thank you for using Royaal Gym Pro.'
-  ].join('\n');
+    preset.key === 'gym'
+      ? 'Thank you for using Royaal Gym Pro.'
+      : 'Thank you for using Royaal Business Pro.'
+  );
+
+  return lines.join('\n');
 }
 
 function recordReportLogMessage({ tenantId, recipientPhone, messageText, status, error = null }) {
@@ -138,22 +178,20 @@ function recordReportLogMessage({ tenantId, recipientPhone, messageText, status,
 }
 
 /**
- * Generate, send via Meta WhatsApp Cloud API (or configured fallback), and persist a single tenant's daily report.
+ * Generate, send strictly via WhatsApp Web (@whiskeysockets/baileys), and persist a single tenant's daily report.
  */
 export async function sendAndRecordTenantDailyReport(
   tenantOrId,
   {
     reportDate = null,
     isScheduled = false,
-    windowEndTimeIst = '22:00:59',
-    metaConfigOverride = null,
-    retryBaseDelayMs
+    windowEndTimeIst = '22:00:59'
   } = {}
 ) {
   const tenantId = typeof tenantOrId === 'string' ? tenantOrId : tenantOrId?.id;
   const tenant = db.prepare('SELECT * FROM tenants WHERE id = ?').get(tenantId);
   if (!tenant) {
-    throw new Error('Gym tenant not found');
+    throw new Error('Shop tenant not found');
   }
 
   const effectiveDate = reportDate || getIstNow().dateStr;
@@ -179,6 +217,7 @@ export async function sendAndRecordTenantDailyReport(
     const metrics = aggregateTenantDailyMetrics(tenant, effectiveDate, { windowEndTimeIst });
     const messageBody = formatDailyReportMessage({
       gymName: tenant.gym_name,
+      businessType: tenant.business_type,
       reportDate: effectiveDate,
       metrics
     });
@@ -189,11 +228,11 @@ export async function sendAndRecordTenantDailyReport(
     if (!recipientPhone) {
       delivery = {
         ok: false,
-        provider: 'meta_cloud_api',
+        provider: 'whatsapp_web',
         attempts: 0,
         templateName: null,
         metaMessageId: null,
-        error: 'Owner WhatsApp number is not configured for this gym'
+        error: 'Owner WhatsApp number is not configured for this shop'
       };
       recordReportLogMessage({
         tenantId: tenant.id,
@@ -203,57 +242,22 @@ export async function sendAndRecordTenantDailyReport(
         error: delivery.error
       });
     } else {
-      const cfg = getMetaCloudConfig(metaConfigOverride);
-      if (cfg.accessToken && cfg.phoneNumberId) {
-        delivery = await sendMetaCloudReport({
-          toPhone: recipientPhone,
-          messageText: messageBody,
-          metrics,
-          configOverride: metaConfigOverride,
-          retryBaseDelayMs
-        });
-        recordReportLogMessage({
-          tenantId: tenant.id,
-          recipientPhone,
-          messageText: messageBody,
-          status: delivery.ok ? 'sent' : 'failed',
-          error: delivery.error || null
-        });
-      } else if (cfg.allowWaWebFallback) {
-        const waOutcome = await sendTenantMessage({
-          tenantId: tenant.id,
-          clientId: null,
-          recipientPhone,
-          messageType: 'daily_business_report',
-          text: messageBody,
-          imagePath: null
-        });
-        delivery = {
-          ok: waOutcome.ok,
-          provider: 'whatsapp_web',
-          attempts: 1,
-          templateName: null,
-          metaMessageId: null,
-          error: waOutcome.error || null
-        };
-      } else {
-        delivery = {
-          ok: false,
-          provider: 'meta_cloud_api',
-          attempts: 0,
-          templateName: cfg.templateName || null,
-          metaMessageId: null,
-          error:
-            'Meta WhatsApp Cloud API credentials are not configured (set Phone Number ID & Access Token in Daily Reports Management)'
-        };
-        recordReportLogMessage({
-          tenantId: tenant.id,
-          recipientPhone,
-          messageText: messageBody,
-          status: 'failed',
-          error: delivery.error
-        });
-      }
+      const waOutcome = await sendTenantMessage({
+        tenantId: tenant.id,
+        clientId: null,
+        recipientPhone,
+        messageType: 'daily_business_report',
+        text: messageBody,
+        imagePath: null
+      });
+      delivery = {
+        ok: waOutcome.ok,
+        provider: 'whatsapp_web',
+        attempts: 1,
+        templateName: null,
+        metaMessageId: null,
+        error: waOutcome.error || null
+      };
     }
 
     const reportStatus = delivery.ok ? 'sent' : 'failed';
@@ -300,9 +304,9 @@ export async function sendAndRecordTenantDailyReport(
       metrics.expiredMemberships,
       metrics.todaysCollection,
       messageBody,
-      delivery.provider || 'meta_cloud_api',
-      delivery.templateName || null,
-      delivery.metaMessageId || null,
+      'whatsapp_web',
+      null,
+      null,
       reportStatus,
       delivery.attempts || 1,
       delivery.error || null,
@@ -331,14 +335,12 @@ export async function sendAndRecordTenantDailyReport(
 }
 
 /**
- * Execute daily report generation & delivery for all active gyms independently.
+ * Execute daily report generation & delivery for all active shops independently via WhatsApp Web.
  */
 export async function runScheduledDailyReports({
   reportDate = null,
   isScheduled = true,
-  windowEndTimeIst = '22:00:59',
-  metaConfigOverride = null,
-  retryBaseDelayMs
+  windowEndTimeIst = '22:00:59'
 } = {}) {
   const effectiveDate = reportDate || getIstNow().dateStr;
   const activeTenants = db
@@ -351,9 +353,7 @@ export async function runScheduledDailyReports({
       const res = await sendAndRecordTenantDailyReport(tenant, {
         reportDate: effectiveDate,
         isScheduled,
-        windowEndTimeIst,
-        metaConfigOverride,
-        retryBaseDelayMs
+        windowEndTimeIst
       });
       results.push({ tenantId: tenant.id, gymName: tenant.gym_name, ...res });
     } catch (err) {

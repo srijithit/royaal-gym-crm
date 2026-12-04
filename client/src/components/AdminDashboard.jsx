@@ -23,6 +23,83 @@ import {
   MessageCircle
 } from 'lucide-react';
 import { api } from '../api.js';
+import {
+  BUSINESS_PRESETS,
+  BUSINESS_PRESET_LIST,
+  getBusinessPreset
+} from '../../../server/businessPresets.js';
+
+const BADGE_TONE_CLASSES = {
+  indigo: 'bg-indigo-50 text-indigo-700 border-indigo-200',
+  amber: 'bg-amber-50 text-amber-800 border-amber-200',
+  sky: 'bg-sky-50 text-sky-700 border-sky-200',
+  rose: 'bg-rose-50 text-rose-700 border-rose-200',
+  slate: 'bg-slate-100 text-slate-700 border-slate-200'
+};
+
+function resolvePreset(businessType, presetsMap = BUSINESS_PRESETS) {
+  return presetsMap?.[businessType] || getBusinessPreset(businessType);
+}
+
+function BusinessTypeBadge({ businessType, presetsMap }) {
+  const preset = resolvePreset(businessType, presetsMap);
+  const toneCls = BADGE_TONE_CLASSES[preset.badgeTone] || BADGE_TONE_CLASSES.slate;
+  return (
+    <span
+      className={`inline-flex items-center text-[10px] font-semibold px-2 py-0.5 rounded-full border ${toneCls}`}
+    >
+      {preset.label}
+    </span>
+  );
+}
+
+function WhatsAppStatusBadge({ liveWa }) {
+  const status = liveWa?.status || 'disconnected';
+  if (status === 'connected') {
+    return (
+      <span className="inline-flex items-center gap-1.5 text-xs font-medium px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700">
+        <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+        <span>connected{liveWa?.phone ? ` (${liveWa.phone})` : ''}</span>
+      </span>
+    );
+  }
+  if (status === 'qr_ready') {
+    return (
+      <span className="inline-flex items-center gap-1.5 text-xs font-medium px-2.5 py-1 rounded-full bg-sky-50 text-sky-700">
+        <span className="w-1.5 h-1.5 rounded-full bg-sky-500 animate-pulse" />
+        <span>qr_ready</span>
+      </span>
+    );
+  }
+  if (status === 'connecting') {
+    return (
+      <span className="inline-flex items-center gap-1.5 text-xs font-medium px-2.5 py-1 rounded-full bg-amber-50 text-amber-700">
+        <span className="w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse" />
+        <span>connecting</span>
+      </span>
+    );
+  }
+  return (
+    <span className="inline-flex items-center gap-1.5 text-xs font-medium px-2.5 py-1 rounded-full bg-slate-100 text-slate-600">
+      <span className="w-1.5 h-1.5 rounded-full bg-slate-400" />
+      <span>disconnected</span>
+    </span>
+  );
+}
+
+function buildPresetTemplateFields(businessType, language, presetsMap = BUSINESS_PRESETS) {
+  const preset = resolvePreset(businessType, presetsMap);
+  const lang = language === 'english' ? 'english' : 'tanglish';
+  const tpls = preset.defaultTemplates?.[lang] || preset.defaultTemplates?.tanglish || {};
+  return {
+    dailyCheckinTemplate: tpls.daily_checkin || '',
+    readyTemplate: tpls.ready_alert || '',
+    expiryTemplate: tpls.expiring || '',
+    pendingTemplate: tpls.pending || '',
+    expiredTemplate: tpls.expired || '',
+    paidTemplate: tpls.paid || ''
+  };
+}
 
 function logoUrlFromPath(p) {
   return p ? `/${p.replace(/\\/g, '/').replace(/^data\//, '')}` : null;
@@ -90,7 +167,9 @@ function OwnerWhatsAppChatButton({ tenant, className = '' }) {
 }
 
 export default function AdminDashboard({ user, onLogout, onUserUpdate }) {
-  const emptyForm = {
+  const makeEmptyForm = (presetsMap = BUSINESS_PRESETS) => ({
+    businessType: 'gym',
+    messageLanguage: 'tanglish',
     gymName: '',
     ownerName: '',
     ownerPhone: '',
@@ -101,9 +180,12 @@ export default function AdminDashboard({ user, onLogout, onUserUpdate }) {
     dailyReminderTime: '06:00',
     status: 'active',
     dailyReminderEnabled: true,
-    dailyReportEnabled: true
-  };
+    dailyReportEnabled: true,
+    ...buildPresetTemplateFields('gym', 'tanglish', presetsMap)
+  });
 
+  const [presetsMap, setPresetsMap] = useState(BUSINESS_PRESETS);
+  const [presetList, setPresetList] = useState(BUSINESS_PRESET_LIST);
   const [tenants, setTenants] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -124,10 +206,23 @@ export default function AdminDashboard({ user, onLogout, onUserUpdate }) {
   const [resendingTenantId, setResendingTenantId] = useState('');
   const [previewReport, setPreviewReport] = useState(null);
 
-  const [form, setForm] = useState(emptyForm);
+  const [form, setForm] = useState(() => makeEmptyForm(BUSINESS_PRESETS));
+  const [showTemplateFields, setShowTemplateFields] = useState(false);
   const [logoFile, setLogoFile] = useState(null);
   const [logoPreview, setLogoPreview] = useState('');
   const [removeExistingLogo, setRemoveExistingLogo] = useState(false);
+
+  async function loadPresets() {
+    try {
+      const data = await api('/api/presets');
+      if (data.presets) setPresetsMap(data.presets);
+      if (Array.isArray(data.presetList) && data.presetList.length > 0) {
+        setPresetList(data.presetList);
+      }
+    } catch {
+      // Fallback to shared module presets
+    }
+  }
 
   async function loadTenants() {
     try {
@@ -156,6 +251,7 @@ export default function AdminDashboard({ user, onLogout, onUserUpdate }) {
   }
 
   useEffect(() => {
+    loadPresets();
     loadTenants();
     loadReports('');
   }, []);
@@ -219,15 +315,21 @@ export default function AdminDashboard({ user, onLogout, onUserUpdate }) {
 
   function openAddModal() {
     setEditingTenant(null);
-    setForm(emptyForm);
+    setForm(makeEmptyForm(presetsMap));
+    setShowTemplateFields(true);
     clearSelectedLogo();
     setRemoveExistingLogo(false);
     setShowTenantModal(true);
   }
 
   function openEditModal(tenant) {
+    const bType = tenant.business_type || 'gym';
+    const lang = tenant.message_language === 'english' ? 'english' : 'tanglish';
+    const defaults = buildPresetTemplateFields(bType, lang, presetsMap);
     setEditingTenant(tenant);
     setForm({
+      businessType: bType,
+      messageLanguage: lang,
       gymName: tenant.gym_name || '',
       ownerName: tenant.owner_name || '',
       ownerPhone: tenant.owner_phone || '',
@@ -238,11 +340,49 @@ export default function AdminDashboard({ user, onLogout, onUserUpdate }) {
       dailyReminderTime: tenant.daily_reminder_time || '06:00',
       status: tenant.status || 'active',
       dailyReminderEnabled: Boolean(tenant.daily_reminder_enabled),
-      dailyReportEnabled: tenant.daily_report_enabled !== 0
+      dailyReportEnabled: tenant.daily_report_enabled !== 0,
+      dailyCheckinTemplate: tenant.daily_checkin_template || defaults.dailyCheckinTemplate,
+      readyTemplate: tenant.ready_template || defaults.readyTemplate,
+      expiryTemplate: tenant.expiry_template || tenant.reminder_template || defaults.expiryTemplate,
+      pendingTemplate: tenant.pending_template || defaults.pendingTemplate,
+      expiredTemplate: tenant.expired_template || defaults.expiredTemplate,
+      paidTemplate: tenant.paid_template || defaults.paidTemplate
     });
+    setShowTemplateFields(false);
     clearSelectedLogo();
     setRemoveExistingLogo(false);
     setShowTenantModal(true);
+  }
+
+  function handleFormBusinessTypeChange(nextType) {
+    if (!editingTenant) {
+      setForm((prev) => ({
+        ...prev,
+        businessType: nextType,
+        ...buildPresetTemplateFields(nextType, prev.messageLanguage, presetsMap)
+      }));
+    } else {
+      setForm((prev) => ({
+        ...prev,
+        businessType: nextType,
+        ...buildPresetTemplateFields(nextType, prev.messageLanguage, presetsMap)
+      }));
+    }
+  }
+
+  function handleFormLanguageChange(nextLang) {
+    setForm((prev) => ({
+      ...prev,
+      messageLanguage: nextLang,
+      ...buildPresetTemplateFields(prev.businessType, nextLang, presetsMap)
+    }));
+  }
+
+  function handleApplyPresetTemplates() {
+    setForm((prev) => ({
+      ...prev,
+      ...buildPresetTemplateFields(prev.businessType, prev.messageLanguage, presetsMap)
+    }));
   }
 
   function closeTenantModal() {
@@ -276,6 +416,8 @@ export default function AdminDashboard({ user, onLogout, onUserUpdate }) {
         let body;
         if (logoFile) {
           const fd = new FormData();
+          fd.append('businessType', form.businessType);
+          fd.append('messageLanguage', form.messageLanguage);
           fd.append('gymName', form.gymName);
           fd.append('ownerName', form.ownerName);
           fd.append('ownerPhone', form.ownerPhone);
@@ -286,11 +428,19 @@ export default function AdminDashboard({ user, onLogout, onUserUpdate }) {
           fd.append('status', form.status);
           fd.append('dailyReminderEnabled', String(form.dailyReminderEnabled));
           fd.append('dailyReportEnabled', String(form.dailyReportEnabled));
+          fd.append('dailyCheckinTemplate', form.dailyCheckinTemplate);
+          fd.append('readyTemplate', form.readyTemplate);
+          fd.append('expiryTemplate', form.expiryTemplate);
+          fd.append('pendingTemplate', form.pendingTemplate);
+          fd.append('expiredTemplate', form.expiredTemplate);
+          fd.append('paidTemplate', form.paidTemplate);
           if (form.password) fd.append('newPassword', form.password);
           fd.append('logo', logoFile);
           body = fd;
         } else {
           body = {
+            businessType: form.businessType,
+            messageLanguage: form.messageLanguage,
             gymName: form.gymName,
             ownerName: form.ownerName,
             ownerPhone: form.ownerPhone,
@@ -301,6 +451,12 @@ export default function AdminDashboard({ user, onLogout, onUserUpdate }) {
             status: form.status,
             dailyReminderEnabled: form.dailyReminderEnabled,
             dailyReportEnabled: form.dailyReportEnabled,
+            dailyCheckinTemplate: form.dailyCheckinTemplate,
+            readyTemplate: form.readyTemplate,
+            expiryTemplate: form.expiryTemplate,
+            pendingTemplate: form.pendingTemplate,
+            expiredTemplate: form.expiredTemplate,
+            paidTemplate: form.paidTemplate,
             ...(form.password ? { newPassword: form.password } : {}),
             ...(removeExistingLogo ? { removeLogo: true } : {})
           };
@@ -311,6 +467,8 @@ export default function AdminDashboard({ user, onLogout, onUserUpdate }) {
         let body;
         if (logoFile) {
           const fd = new FormData();
+          fd.append('businessType', form.businessType);
+          fd.append('messageLanguage', form.messageLanguage);
           fd.append('gymName', form.gymName);
           fd.append('ownerName', form.ownerName);
           fd.append('ownerPhone', form.ownerPhone);
@@ -320,15 +478,21 @@ export default function AdminDashboard({ user, onLogout, onUserUpdate }) {
           fd.append('password', form.password);
           fd.append('dailyReminderTime', form.dailyReminderTime);
           fd.append('dailyReportEnabled', String(form.dailyReportEnabled));
+          fd.append('dailyCheckinTemplate', form.dailyCheckinTemplate);
+          fd.append('readyTemplate', form.readyTemplate);
+          fd.append('expiryTemplate', form.expiryTemplate);
+          fd.append('pendingTemplate', form.pendingTemplate);
+          fd.append('expiredTemplate', form.expiredTemplate);
+          fd.append('paidTemplate', form.paidTemplate);
           fd.append('logo', logoFile);
           body = fd;
         } else {
           body = form;
         }
         await api('/api/admin/tenants', { method: 'POST', body });
-        setNotice(`Gym "${form.gymName}" created. Owner login: ${form.email}`);
+        setNotice(`Shop "${form.gymName}" created. Owner login: ${form.email}`);
       }
-      setForm(emptyForm);
+      setForm(makeEmptyForm(presetsMap));
       closeTenantModal();
       await Promise.all([loadTenants(), loadReports()]);
     } catch (err) {
@@ -409,11 +573,14 @@ export default function AdminDashboard({ user, onLogout, onUserUpdate }) {
   const filteredTenants = tenants.filter((t) => {
     const q = search.trim().toLowerCase();
     if (!q) return true;
+    const preset = resolvePreset(t.business_type, presetsMap);
     return (
       t.gym_name.toLowerCase().includes(q) ||
       t.owner_name.toLowerCase().includes(q) ||
       t.email.toLowerCase().includes(q) ||
-      t.owner_phone.includes(q)
+      t.owner_phone.includes(q) ||
+      preset.key.toLowerCase().includes(q) ||
+      preset.label.toLowerCase().includes(q)
     );
   });
 
@@ -435,14 +602,14 @@ export default function AdminDashboard({ user, onLogout, onUserUpdate }) {
           <div className="h-16 px-4 flex items-center gap-3 border-b border-neutral-800">
             <img
               src="/royaal-logo.jpg"
-              alt="Royaal Gym Pro"
+              alt="Royaal Tech"
               className="w-10 h-10 rounded-lg object-cover border border-neutral-800 shrink-0"
             />
             <div className="min-w-0">
               <div className="font-semibold text-sm text-white leading-tight truncate">
-                Royaal Gym Pro
+                Royaal Tech
               </div>
-              <div className="text-[11px] text-neutral-400 truncate">Automation · Growth</div>
+              <div className="text-[11px] text-neutral-400 truncate">Multi-Business WhatsApp</div>
             </div>
           </div>
 
@@ -467,7 +634,7 @@ export default function AdminDashboard({ user, onLogout, onUserUpdate }) {
               }`}
             >
               <Building2 className="w-4 h-4" />
-              Gym Management
+              Shop Management
             </button>
             <button
               onClick={() => {
@@ -513,14 +680,14 @@ export default function AdminDashboard({ user, onLogout, onUserUpdate }) {
           <div className="flex items-center gap-3 flex-1 max-w-md">
             <img
               src="/royaal-logo.jpg"
-              alt="Royaal Gym Pro"
+              alt="Royaal Tech"
               className="md:hidden w-9 h-9 rounded-lg object-cover border border-slate-200 shrink-0"
             />
             <div className="relative flex-1">
               <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
               <input
                 type="text"
-                placeholder="Search gyms, owners..."
+                placeholder="Search shops, business types, owners..."
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 className="w-full pl-9 pr-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs sm:text-sm focus:outline-none focus:border-indigo-500 focus:bg-white"
@@ -534,7 +701,7 @@ export default function AdminDashboard({ user, onLogout, onUserUpdate }) {
               className="md:hidden inline-flex items-center gap-1.5 bg-indigo-600 text-white text-xs font-medium px-3 py-2 rounded-xl cursor-pointer"
             >
               <Plus className="w-3.5 h-3.5" />
-              Add Gym
+              Add Shop
             </button>
             <button
               type="button"
@@ -584,27 +751,27 @@ export default function AdminDashboard({ user, onLogout, onUserUpdate }) {
                   Welcome Back, {user.name || 'Super Admin'}
                 </h1>
                 <p className="text-sm text-slate-500 mt-0.5">
-                  Here is your live multi-tenant gym overview.
+                  Here is your live multi-business WhatsApp Web SaaS overview.
                 </p>
               </div>
 
               <div className="grid grid-cols-4 gap-3.5">
                 <DesktopKpi
-                  label="Total Gyms"
+                  label="Total Shops"
                   value={tenants.length}
                   icon={<Building2 className="w-5 h-5 text-indigo-600" />}
                   bg="bg-indigo-50/80 border-indigo-100"
                   iconBg="bg-indigo-100"
                 />
                 <DesktopKpi
-                  label="Active Gyms"
+                  label="Active Shops"
                   value={activeGyms}
                   icon={<PlayCircle className="w-5 h-5 text-emerald-600" />}
                   bg="bg-emerald-50/70 border-emerald-100"
                   iconBg="bg-emerald-100"
                 />
                 <DesktopKpi
-                  label="Total Members"
+                  label="Total Records"
                   value={totalClients}
                   icon={<Users className="w-5 h-5 text-sky-600" />}
                   bg="bg-sky-50/70 border-sky-100"
@@ -624,19 +791,19 @@ export default function AdminDashboard({ user, onLogout, onUserUpdate }) {
           {/* Mobile 2x2 KPI Cards */}
           <div className={`grid grid-cols-2 gap-3 md:hidden ${section === 'gyms' || section === 'reports' ? 'hidden' : ''}`}>
             <MobileKpi
-              label="Total Gyms"
+              label="Total Shops"
               value={tenants.length}
               icon={<Building2 className="w-4 h-4 text-indigo-600" />}
               tint="bg-indigo-50"
             />
             <MobileKpi
-              label="Active Gyms"
+              label="Active Shops"
               value={activeGyms}
               icon={<PlayCircle className="w-4 h-4 text-emerald-700" />}
               tint="bg-emerald-50"
             />
             <MobileKpi
-              label="Total Members"
+              label="Total Records"
               value={totalClients}
               icon={<Users className="w-4 h-4 text-amber-700" />}
               tint="bg-amber-50"
@@ -653,7 +820,7 @@ export default function AdminDashboard({ user, onLogout, onUserUpdate }) {
           <div className={`md:hidden space-y-3 ${section === 'reports' ? 'hidden' : ''}`}>
             <div className="flex items-center justify-between">
               <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-                Gym Owners ({filteredTenants.length})
+                Shop Tenants ({filteredTenants.length})
               </h2>
               <button
                 onClick={() => setSection(section === 'gyms' ? 'dashboard' : 'gyms')}
@@ -669,24 +836,24 @@ export default function AdminDashboard({ user, onLogout, onUserUpdate }) {
               </div>
             ) : filteredTenants.length === 0 ? (
               <div className="bg-white rounded-2xl border border-slate-200 p-8 text-center space-y-3">
-                <p className="text-sm text-slate-600">No gym owners found.</p>
+                <p className="text-sm text-slate-600">No shop tenants found.</p>
                 <button
                   onClick={openAddModal}
                   className="w-full py-2.5 rounded-xl bg-indigo-600 text-white text-xs font-medium cursor-pointer"
                 >
-                  + Add Gym Owner
+                  + Add Shop Tenant
                 </button>
               </div>
             ) : (
               filteredTenants.map((t) => {
-                const waConnected = t.liveWa?.status === 'connected';
+                const preset = resolvePreset(t.business_type, presetsMap);
                 return (
                   <div
                     key={t.id}
                     className="bg-white rounded-2xl border border-slate-200 p-4 space-y-3"
                   >
                     <div className="flex items-center gap-3">
-                      <label className="relative cursor-pointer shrink-0" title="Change gym logo">
+                      <label className="relative cursor-pointer shrink-0" title="Change shop logo">
                         {t.logo_path ? (
                           <img
                             src={logoUrlFromPath(t.logo_path)}
@@ -720,7 +887,11 @@ export default function AdminDashboard({ user, onLogout, onUserUpdate }) {
                             {t.status}
                           </span>
                         </div>
-                        <div className="text-xs text-slate-500 truncate">
+                        <div className="flex flex-wrap items-center gap-1.5 mt-1">
+                          <BusinessTypeBadge businessType={t.business_type} presetsMap={presetsMap} />
+                          <WhatsAppStatusBadge liveWa={t.liveWa} />
+                        </div>
+                        <div className="text-xs text-slate-500 truncate mt-1">
                           {t.owner_name} · {t.email}
                         </div>
                       </div>
@@ -734,13 +905,13 @@ export default function AdminDashboard({ user, onLogout, onUserUpdate }) {
                         </span>
                       </div>
                       <div>
-                        <span className="text-slate-400 block">Clients</span>
+                        <span className="text-slate-400 block">{preset.recordPlural}</span>
                         <span className="font-semibold tabular-nums text-slate-900">
                           {t.client_count}
                         </span>
                       </div>
                       <div>
-                        <span className="text-slate-400 block">6 AM / 10 PM</span>
+                        <span className="text-slate-400 block">Daily / 10 PM</span>
                         <span className="font-mono text-slate-700">
                           {t.daily_reminder_enabled ? t.daily_reminder_time : 'Off'} ·{' '}
                           {t.daily_report_enabled !== 0 ? 'On' : 'Off'}
@@ -788,10 +959,10 @@ export default function AdminDashboard({ user, onLogout, onUserUpdate }) {
               <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
                 <div>
                   <h2 className="text-sm font-semibold text-slate-900">
-                    Gym Tenants ({filteredTenants.length})
+                    Shop Tenants ({filteredTenants.length})
                   </h2>
                   <p className="text-xs text-slate-500">
-                    Manage owner logins, WhatsApp sessions, and 6 AM reminder schedules.
+                    Manage shop business presets, WhatsApp Web sessions, and reminder schedules.
                   </p>
                 </div>
                 <button
@@ -799,7 +970,7 @@ export default function AdminDashboard({ user, onLogout, onUserUpdate }) {
                   className="inline-flex items-center gap-1.5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold px-3.5 py-2 rounded-xl cursor-pointer"
                 >
                   <Plus className="w-3.5 h-3.5" />
-                  Add Gym Owner
+                  Add Shop Tenant
                 </button>
               </div>
 
@@ -807,12 +978,12 @@ export default function AdminDashboard({ user, onLogout, onUserUpdate }) {
                 <div className="p-10 text-center text-xs text-slate-500">Loading...</div>
               ) : filteredTenants.length === 0 ? (
                 <div className="p-12 text-center space-y-3">
-                  <p className="text-sm text-slate-600">No gym owners match your search.</p>
+                  <p className="text-sm text-slate-600">No shop tenants match your search.</p>
                   <button
                     onClick={openAddModal}
                     className="inline-flex items-center gap-1.5 bg-indigo-600 text-white text-xs font-semibold px-4 py-2 rounded-xl cursor-pointer"
                   >
-                    <Plus className="w-3.5 h-3.5" /> Add Gym Owner
+                    <Plus className="w-3.5 h-3.5" /> Add Shop Tenant
                   </button>
                 </div>
               ) : (
@@ -820,24 +991,24 @@ export default function AdminDashboard({ user, onLogout, onUserUpdate }) {
                   <table className="w-full text-sm text-left">
                     <thead className="bg-slate-50 text-[11px] font-semibold uppercase tracking-wider text-slate-500 border-b border-slate-200">
                       <tr>
-                        <th className="px-5 py-3">Gym Name</th>
+                        <th className="px-5 py-3">Shop &amp; Preset</th>
                         <th className="px-5 py-3">Owner &amp; Login</th>
-                        <th className="px-5 py-3">WhatsApp</th>
-                        <th className="px-5 py-3">Members</th>
+                        <th className="px-5 py-3">WhatsApp Web</th>
+                        <th className="px-5 py-3">Records</th>
                         <th className="px-5 py-3">Status</th>
                         <th className="px-5 py-3 text-right">Actions</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
                       {filteredTenants.map((t) => {
-                        const waConnected = t.liveWa?.status === 'connected';
+                        const preset = resolvePreset(t.business_type, presetsMap);
                         return (
                           <tr key={t.id} className="hover:bg-slate-50/70">
                             <td className="px-5 py-3.5">
                               <div className="flex items-center gap-3">
                                 <label
                                   className="relative group cursor-pointer shrink-0"
-                                  title="Click to upload/change gym logo"
+                                  title="Click to upload/change shop logo"
                                 >
                                   {t.logo_path ? (
                                     <img
@@ -861,8 +1032,14 @@ export default function AdminDashboard({ user, onLogout, onUserUpdate }) {
                                   />
                                 </label>
                                 <div>
-                                  <div className="font-semibold text-slate-900">{t.gym_name}</div>
-                                  <div className="text-[11px] font-mono text-slate-400">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <span className="font-semibold text-slate-900">{t.gym_name}</span>
+                                    <BusinessTypeBadge
+                                      businessType={t.business_type}
+                                      presetsMap={presetsMap}
+                                    />
+                                  </div>
+                                  <div className="text-[11px] font-mono text-slate-400 mt-0.5">
                                     {t.daily_reminder_enabled ? `${t.daily_reminder_time} IST` : 'Paused'}
                                   </div>
                                 </div>
@@ -876,23 +1053,11 @@ export default function AdminDashboard({ user, onLogout, onUserUpdate }) {
                               </div>
                             </td>
                             <td className="px-5 py-3.5 whitespace-nowrap">
-                              <span
-                                className={`inline-flex items-center gap-1.5 text-xs font-medium px-2.5 py-1 rounded-full ${
-                                  waConnected
-                                    ? 'bg-emerald-50 text-emerald-700'
-                                    : 'bg-slate-100 text-slate-600'
-                                }`}
-                              >
-                                <span
-                                  className={`w-1.5 h-1.5 rounded-full ${
-                                    waConnected ? 'bg-emerald-500' : 'bg-slate-400'
-                                  }`}
-                                />
-                                {waConnected ? t.liveWa?.phone || 'Connected' : 'Unlinked'}
-                              </span>
+                              <WhatsAppStatusBadge liveWa={t.liveWa} />
                             </td>
                             <td className="px-5 py-3.5 text-xs tabular-nums text-slate-700 whitespace-nowrap">
-                              <span className="font-semibold text-slate-900">{t.client_count}</span>
+                              <span className="font-semibold text-slate-900">{t.client_count}</span>{' '}
+                              <span className="text-slate-500">{preset.recordPlural.toLowerCase()}</span>
                               {t.pending_count > 0 && (
                                 <span className="ml-1.5 text-amber-700">
                                   ({t.pending_count} due)
@@ -964,7 +1129,7 @@ export default function AdminDashboard({ user, onLogout, onUserUpdate }) {
                     Daily Reports Management
                   </h1>
                   <p className="text-xs sm:text-sm text-slate-500 mt-0.5">
-                    Automated 10:00 PM IST daily gym performance summaries via WhatsApp.
+                    Automated 10:00 PM IST daily shop performance summaries sent exclusively via WhatsApp Web.
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
@@ -1031,10 +1196,10 @@ export default function AdminDashboard({ user, onLogout, onUserUpdate }) {
                 <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
                   <div>
                     <h2 className="text-sm font-semibold text-slate-900">
-                      Gym-Wise Delivery Status ({reportData?.date || reportDate || 'Today'})
+                      Shop-Wise Delivery Status ({reportData?.date || reportDate || 'Today'})
                     </h2>
                     <p className="text-xs text-slate-500">
-                      Each gym owner receives only their gym&apos;s isolated metrics at 10:00 PM IST.
+                      Each shop owner receives only their isolated business metrics at 10:00 PM IST via WhatsApp Web.
                     </p>
                   </div>
                   <button
@@ -1056,7 +1221,7 @@ export default function AdminDashboard({ user, onLogout, onUserUpdate }) {
                     <table className="w-full text-sm text-left">
                       <thead className="bg-slate-50 text-[11px] font-semibold uppercase tracking-wider text-slate-500 border-b border-slate-200">
                         <tr>
-                          <th className="px-5 py-3">Gym</th>
+                          <th className="px-5 py-3">Shop</th>
                           <th className="px-5 py-3">Owner WhatsApp</th>
                           <th className="px-5 py-3">Metrics Summary</th>
                           <th className="px-5 py-3">Delivery Status</th>
@@ -1068,13 +1233,20 @@ export default function AdminDashboard({ user, onLogout, onUserUpdate }) {
                         {reportData.gymStatuses.map((g) => {
                           const rep = g.report;
                           const sendingThis = resendingTenantId === g.tenantId;
+                          const preset = resolvePreset(g.businessType, presetsMap);
                           return (
                             <tr key={g.tenantId} className="hover:bg-slate-50/70">
                               <td className="px-5 py-3.5">
-                                <div className="font-semibold text-slate-900 text-xs sm:text-sm">
-                                  {g.gymName}
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="font-semibold text-slate-900 text-xs sm:text-sm">
+                                    {g.gymName}
+                                  </span>
+                                  <BusinessTypeBadge
+                                    businessType={g.businessType}
+                                    presetsMap={presetsMap}
+                                  />
                                 </div>
-                                <div className="text-[11px] text-slate-500">
+                                <div className="text-[11px] text-slate-500 mt-0.5">
                                   {g.ownerName} · {g.dailyReportEnabled ? 'Auto 10 PM On' : 'Auto Off'}
                                 </div>
                               </td>
@@ -1087,13 +1259,13 @@ export default function AdminDashboard({ user, onLogout, onUserUpdate }) {
                                 {rep ? (
                                   <div className="space-y-0.5 tabular-nums">
                                     <div>
-                                      Members: <strong className="text-slate-900">{rep.total_members}</strong> · Paid Today:{' '}
+                                      {preset.recordPlural}: <strong className="text-slate-900">{rep.total_members}</strong> · Paid Today:{' '}
                                       <strong className="text-emerald-700">{rep.paid_today}</strong> · Pending:{' '}
                                       <strong className="text-amber-700">{rep.pending_payments}</strong>
                                     </div>
                                     <div className="text-[11px] text-slate-500">
-                                      Collection: ₹{Number(rep.todays_collection || 0).toLocaleString('en-IN')} · Expiring 7d:{' '}
-                                      {rep.expiring_memberships} · Expired: {rep.expired_memberships}
+                                      Collection: ₹{Number(rep.todays_collection || 0).toLocaleString('en-IN')} · {preset.ui?.dueSoonBadge || 'Due Soon'} 7d:{' '}
+                                      {rep.expiring_memberships} · {preset.ui?.overdueBadge || 'Overdue'}: {rep.expired_memberships}
                                     </div>
                                   </div>
                                 ) : (
@@ -1177,7 +1349,7 @@ export default function AdminDashboard({ user, onLogout, onUserUpdate }) {
           }`}
         >
           <Building2 className="w-4 h-4" />
-          Gyms
+          Shops
         </button>
         <button
           onClick={() => {
@@ -1196,7 +1368,7 @@ export default function AdminDashboard({ user, onLogout, onUserUpdate }) {
           className="flex flex-col items-center justify-center gap-1 text-[10px] font-medium text-slate-500"
         >
           <Plus className="w-4 h-4" />
-          Add Gym
+          Add Shop
         </button>
         <button
           onClick={onLogout}
@@ -1209,11 +1381,12 @@ export default function AdminDashboard({ user, onLogout, onUserUpdate }) {
 
       {showTenantModal && (
         <Modal
-          title={editingTenant ? `Edit Gym Owner — ${editingTenant.gym_name}` : 'Add Gym Owner'}
+          maxWidth="max-w-xl"
+          title={editingTenant ? `Edit Shop Tenant — ${editingTenant.gym_name}` : 'Add Shop Tenant'}
           subtitle={
             editingTenant
-              ? 'Update gym details, owner login credentials, reminder schedule, or logo.'
-              : 'Creates an isolated gym workspace with its own WhatsApp Web session.'
+              ? 'Update business type, shop details, WhatsApp templates, or owner login.'
+              : 'Creates an isolated shop workspace with its own business preset & WhatsApp Web session.'
           }
           onClose={closeTenantModal}
         >
@@ -1223,13 +1396,13 @@ export default function AdminDashboard({ user, onLogout, onUserUpdate }) {
                 {activeLogoPreview ? (
                   <img
                     src={activeLogoPreview}
-                    alt="Gym logo preview"
+                    alt="Shop logo preview"
                     className="w-20 h-20 rounded-full object-cover border-2 border-indigo-200"
                   />
                 ) : (
                   <div className="w-20 h-20 rounded-full bg-indigo-50 border-2 border-dashed border-indigo-200 flex flex-col items-center justify-center text-indigo-600 group-hover:bg-indigo-100 transition">
                     <Camera className="w-5 h-5" />
-                    <span className="text-[10px] font-medium mt-0.5">Gym Logo</span>
+                    <span className="text-[10px] font-medium mt-0.5">Shop Logo</span>
                   </div>
                 )}
                 <span className="absolute bottom-0 right-0 w-6 h-6 rounded-full bg-indigo-600 text-white flex items-center justify-center border-2 border-white shadow-xs">
@@ -1279,7 +1452,42 @@ export default function AdminDashboard({ user, onLogout, onUserUpdate }) {
                 ) : null}
               </div>
             </div>
-            <Field label="Gym Name" value={form.gymName} onChange={(v) => setForm({ ...form, gymName: v })} placeholder="IronWorks Studio" required />
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Business Type Preset
+                </label>
+                <select
+                  aria-label="Business Type"
+                  value={form.businessType}
+                  onChange={(e) => handleFormBusinessTypeChange(e.target.value)}
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm bg-white focus:outline-none focus:border-indigo-600"
+                >
+                  {presetList.map((p) => (
+                    <option key={p.key} value={p.key}>
+                      {p.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Default Template Language
+                </label>
+                <select
+                  aria-label="Default Template Language"
+                  value={form.messageLanguage}
+                  onChange={(e) => handleFormLanguageChange(e.target.value)}
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm bg-white focus:outline-none focus:border-indigo-600"
+                >
+                  <option value="tanglish">Tanglish</option>
+                  <option value="english">English</option>
+                </select>
+              </div>
+            </div>
+
+            <Field label="Shop / Business Name" value={form.gymName} onChange={(v) => setForm({ ...form, gymName: v })} placeholder="e.g. Royal Tailors / IronWorks" required />
             <Field label="Owner Name" value={form.ownerName} onChange={(v) => setForm({ ...form, ownerName: v })} placeholder="Karthik Raja" required />
             <Field label="Owner Mobile Number (91...)" type="tel" value={form.ownerPhone} onChange={(v) => setForm({ ...form, ownerPhone: v })} placeholder="e.g. 919876543210" required />
             <div>
@@ -1304,8 +1512,8 @@ export default function AdminDashboard({ user, onLogout, onUserUpdate }) {
                 className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:border-indigo-600"
               />
             </div>
-            <Field label="Gym Address" value={form.gymAddress} onChange={(v) => setForm({ ...form, gymAddress: v })} placeholder="12 MG Road, Chennai" />
-            <Field label="Login Email" type="email" value={form.email} onChange={(v) => setForm({ ...form, email: v })} placeholder="owner@ironworks.in" required />
+            <Field label="Shop Address" value={form.gymAddress} onChange={(v) => setForm({ ...form, gymAddress: v })} placeholder="12 MG Road, Chennai" />
+            <Field label="Login Email" type="email" value={form.email} onChange={(v) => setForm({ ...form, email: v })} placeholder="owner@shop.in" required />
             <Field
               label={editingTenant ? 'New Password (optional, min 6 chars)' : 'Password (min 6 chars)'}
               type="password"
@@ -1315,6 +1523,72 @@ export default function AdminDashboard({ user, onLogout, onUserUpdate }) {
               required={!editingTenant}
             />
             <Field label="Daily Reminder Time (IST)" type="time" value={form.dailyReminderTime} onChange={(v) => setForm({ ...form, dailyReminderTime: v })} />
+
+            <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <div className="text-xs font-semibold text-slate-800">
+                    Preset WhatsApp Templates ({resolvePreset(form.businessType, presetsMap).label} ·{' '}
+                    <span className="capitalize">{form.messageLanguage}</span>)
+                  </div>
+                  <div className="text-[11px] text-slate-500">
+                    Auto-filled from preset. Customize per shop or leave defaults.
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={handleApplyPresetTemplates}
+                    className="text-[11px] font-medium text-indigo-600 hover:underline cursor-pointer"
+                  >
+                    Reset defaults
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowTemplateFields((v) => !v)}
+                    className="text-[11px] font-semibold px-2.5 py-1 rounded-lg bg-white border border-slate-200 text-slate-700 cursor-pointer"
+                  >
+                    {showTemplateFields ? 'Hide' : 'Customize'}
+                  </button>
+                </div>
+              </div>
+
+              {showTemplateFields && (
+                <div className="space-y-2.5 pt-1">
+                  <TemplateTextarea
+                    label="Daily Check-In / Status Update"
+                    value={form.dailyCheckinTemplate}
+                    onChange={(v) => setForm({ ...form, dailyCheckinTemplate: v })}
+                  />
+                  <TemplateTextarea
+                    label="Stage / Ready Alert"
+                    value={form.readyTemplate}
+                    onChange={(v) => setForm({ ...form, readyTemplate: v })}
+                  />
+                  <TemplateTextarea
+                    label="Upcoming Due / Expiry"
+                    value={form.expiryTemplate}
+                    onChange={(v) => setForm({ ...form, expiryTemplate: v })}
+                  />
+                  <TemplateTextarea
+                    label="Pending Fee / Balance"
+                    value={form.pendingTemplate}
+                    onChange={(v) => setForm({ ...form, pendingTemplate: v })}
+                  />
+                  <TemplateTextarea
+                    label="Overdue / Expired"
+                    value={form.expiredTemplate}
+                    onChange={(v) => setForm({ ...form, expiredTemplate: v })}
+                  />
+                  <TemplateTextarea
+                    label="Paid Receipt Confirmation"
+                    value={form.paidTemplate}
+                    onChange={(v) => setForm({ ...form, paidTemplate: v })}
+                  />
+                </div>
+              )}
+            </div>
+
             {editingTenant && (
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
                 <div>
@@ -1336,7 +1610,7 @@ export default function AdminDashboard({ user, onLogout, onUserUpdate }) {
                       onChange={(e) => setForm({ ...form, dailyReminderEnabled: e.target.checked })}
                       className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
                     />
-                    Daily 6 AM Reminder On
+                    Daily Reminder On
                   </label>
                   <label className="flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer select-none">
                     <input
@@ -1355,7 +1629,7 @@ export default function AdminDashboard({ user, onLogout, onUserUpdate }) {
                 Cancel
               </button>
               <button type="submit" className="px-4 py-2 text-xs font-semibold rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white cursor-pointer">
-                {editingTenant ? 'Save Changes' : 'Create Gym Owner'}
+                {editingTenant ? 'Save Changes' : 'Create Shop Tenant'}
               </button>
             </div>
           </form>
@@ -1374,12 +1648,9 @@ export default function AdminDashboard({ user, onLogout, onUserUpdate }) {
             </pre>
             <div className="text-[11px] text-slate-500 space-y-0.5">
               <div>
-                Status: <strong>{previewReport.status}</strong> · Provider: <strong>{previewReport.provider}</strong> · Attempts:{' '}
+                Status: <strong>{previewReport.status}</strong> · Delivery: <strong>WhatsApp Web</strong> · Attempts:{' '}
                 <strong>{previewReport.attempts}</strong>
               </div>
-              {previewReport.meta_message_id && (
-                <div className="font-mono break-all">Meta ID: {previewReport.meta_message_id}</div>
-              )}
               {previewReport.error && <div className="text-red-600">Error: {previewReport.error}</div>}
             </div>
             <div className="flex justify-end">
@@ -1502,14 +1773,28 @@ function MobileKpi({ label, value, icon, tint }) {
   );
 }
 
-function Modal({ title, subtitle, onClose, children }) {
+function Modal({ title, subtitle, onClose, children, maxWidth = 'max-w-md' }) {
   return (
     <div className="fixed inset-0 bg-black/40 flex items-end sm:items-center justify-center p-0 sm:p-4 z-50" onClick={onClose}>
-      <div className="bg-white rounded-t-2xl sm:rounded-2xl max-w-md w-full p-6 border border-slate-200 shadow-lg max-h-[90vh] overflow-y-auto" onClick={(e) => e.stopPropagation()}>
+      <div className={`bg-white rounded-t-2xl sm:rounded-2xl ${maxWidth} w-full p-6 border border-slate-200 shadow-lg max-h-[90vh] overflow-y-auto`} onClick={(e) => e.stopPropagation()}>
         <h3 className="text-base font-semibold text-slate-900">{title}</h3>
         {subtitle && <p className="text-xs text-slate-500 mt-0.5 mb-4">{subtitle}</p>}
         {children}
       </div>
+    </div>
+  );
+}
+
+function TemplateTextarea({ label, value, onChange }) {
+  return (
+    <div>
+      <label className="block text-[11px] font-medium text-slate-600 mb-1">{label}</label>
+      <textarea
+        rows={2}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        className="w-full px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs text-slate-800 focus:outline-none focus:border-indigo-600"
+      />
     </div>
   );
 }

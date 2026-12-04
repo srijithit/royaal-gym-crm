@@ -12,7 +12,7 @@ process.env.GYM_DB_PATH = TEST_DB_PATH;
 
 const { createApp } = await import('./index.js');
 const { db } = await import('./db.js');
-const { clearBatchProtectionForTest, sendBatchReminders } = await import('./scheduler.js');
+const { clearBatchProtectionForTest, runTenantDailyReminders, sendBatchReminders } = await import('./scheduler.js');
 const {
   aggregateTenantDailyMetrics,
   formatDailyReportMessage,
@@ -400,7 +400,7 @@ test('Multi-tenant admin, owner isolation, paid status custom phone, and 6 AM re
   }
 });
 
-test('Daily 10 PM IST business report aggregation, Meta Cloud API retry, templates, and tenant isolation', async () => {
+test('Daily 10 PM IST business report aggregation, WhatsApp Web delivery, duplicate guard, and tenant isolation', async () => {
   const adminLogin = await req('/api/auth/login', {
     method: 'POST',
     body: { email: 'admin@gymsaas.local', password: process.env.ADMIN_PASSWORD || 'Admin@123' }
@@ -597,93 +597,54 @@ test('Daily 10 PM IST business report aggregation, Meta Cloud API retry, templat
   assert.ok(formattedMsg.includes('Paid Today: 2'));
   assert.ok(formattedMsg.includes("Today's Collection: ₹5,500"));
 
-  // Spin up local mock Meta WhatsApp Cloud API server to verify retries + template payloads
-  const capturedCalls = [];
-  let gymAAttempts = 0;
-  const mockMetaServer = http.createServer(async (mReq, mRes) => {
-    const chunks = [];
-    for await (const ch of mReq) chunks.push(ch);
-    const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-    capturedCalls.push({
-      url: mReq.url,
-      auth: mReq.headers.authorization,
-      body
-    });
-
-    if (body.to === '919876540001') {
-      gymAAttempts++;
-      if (gymAAttempts < 3) {
-        mRes.writeHead(503, { 'Content-Type': 'application/json' });
-        mRes.end(JSON.stringify({ error: { message: 'Temporary Meta outage', code: 2 } }));
-        return;
-      }
-      mRes.writeHead(200, { 'Content-Type': 'application/json' });
-      mRes.end(JSON.stringify({ messages: [{ id: 'wamid.test.retry.ok' }] }));
-      return;
-    }
-
-    mRes.writeHead(200, { 'Content-Type': 'application/json' });
-    mRes.end(JSON.stringify({ messages: [{ id: 'wamid.test.gymB.ok' }] }));
+  // Without WhatsApp Web linked, owner send-now fails cleanly under whatsapp_web provider
+  const waDefaultRes = await req('/api/owner/reports/send-now', {
+    method: 'POST',
+    token: tokenA
   });
-  await new Promise((resolve) => mockMetaServer.listen(0, '127.0.0.1', resolve));
-  const mockMetaUrl = `http://127.0.0.1:${mockMetaServer.address().port}`;
+  assert.equal(waDefaultRes.status, 200);
+  assert.equal(waDefaultRes.data.report.provider, 'whatsapp_web');
+  assert.equal(waDefaultRes.data.delivery.ok, false);
+  assert.equal(waDefaultRes.data.delivery.error, 'WhatsApp Web is not connected for this gym');
 
-  const originalPlatformSettings = db
-    .prepare("SELECT * FROM platform_settings WHERE id = 'default'")
-    .get();
-  const prevBaseEnv = process.env.META_WA_BASE_URL;
+  // Pair mock WhatsApp Web sessions for Gym A & Gym B
+  const sentReports = [];
+  const makeMockSock = (tag) => ({
+    onWhatsApp: async (phone) => [{ exists: true, jid: `${phone}@s.whatsapp.net` }],
+    sendMessage: async (jid, payload) => {
+      sentReports.push({ tag, jid, payload });
+      return { key: { id: `wa_rep_${tag}_${sentReports.length}` } };
+    }
+  });
+  setSessionForTest(gymA.id, { status: 'connected', phone: '919000000001', sock: makeMockSock('gymA') });
+  setSessionForTest(gymB.id, { status: 'connected', phone: '919000000002', sock: makeMockSock('gymB') });
 
   try {
-    process.env.META_WA_BASE_URL = mockMetaUrl;
-
-    // Without Meta Cloud API configured, owner send-now routes automatically via WhatsApp Web
-    db.prepare("DELETE FROM platform_settings WHERE id = 'default'").run();
-    const waDefaultRes = await req('/api/owner/reports/send-now', {
-      method: 'POST',
-      token: tokenA
-    });
-    assert.equal(waDefaultRes.status, 200);
-    assert.equal(waDefaultRes.data.report.provider, 'whatsapp_web');
-    assert.equal(waDefaultRes.data.delivery.error, 'WhatsApp Web is not connected for this gym');
-
-    // Save Meta Cloud API settings via Admin API
-    const saveCfg = await req('/api/admin/reports/config', {
-      method: 'PATCH',
-      token: adminToken,
-      body: {
-        phoneNumberId: '1234567890',
-        accessToken: 'TEST_META_TOKEN',
-        apiVersion: 'v21.0',
-        useTemplate: false,
-        allowWaWebFallback: false
-      }
-    });
-    assert.equal(saveCfg.status, 200);
-    assert.equal(saveCfg.data.metaConfig.configured, true);
-    assert.equal(saveCfg.data.metaConfig.hasAccessToken, true);
-
-    // Send Gym A (triggers 2x 503 retries -> succeeds on 3rd attempt) & Gym B
+    // Send Gym A & Gym B strictly via WhatsApp Web
     const deliveryA = await sendAndRecordTenantDailyReport(gymA.id, {
       reportDate: dateStr,
       isScheduled: true,
-      windowEndTimeIst: '23:59:59',
-      retryBaseDelayMs: 5
+      windowEndTimeIst: '23:59:59'
     });
     assert.equal(deliveryA.ok, true);
     assert.equal(deliveryA.report.status, 'sent');
-    assert.equal(deliveryA.report.attempts, 3);
-    assert.equal(deliveryA.report.meta_message_id, 'wamid.test.retry.ok');
+    assert.equal(deliveryA.report.provider, 'whatsapp_web');
     assert.equal(deliveryA.report.recipient_phone, '919876540001');
 
     const deliveryB = await sendAndRecordTenantDailyReport(gymB.id, {
       reportDate: dateStr,
       isScheduled: true,
-      windowEndTimeIst: '23:59:59',
-      retryBaseDelayMs: 5
+      windowEndTimeIst: '23:59:59'
     });
     assert.equal(deliveryB.ok, true);
+    assert.equal(deliveryB.report.provider, 'whatsapp_web');
     assert.equal(deliveryB.report.recipient_phone, '919876540002');
     assert.equal(deliveryB.report.todays_collection, 0);
+
+    assert.equal(sentReports.length, 2);
+    assert.equal(sentReports[0].jid, '919876540001@s.whatsapp.net');
+    assert.ok(sentReports[0].payload.text.includes("Today's Collection: ₹5,500"));
+    assert.equal(sentReports[1].jid, '919876540002@s.whatsapp.net');
 
     // Scheduled re-run for same date prevents duplicate reports
     const duplicateGuard = await sendAndRecordTenantDailyReport(gymA.id, {
@@ -693,17 +654,7 @@ test('Daily 10 PM IST business report aggregation, Meta Cloud API retry, templat
     assert.equal(duplicateGuard.skipped, true);
     assert.equal(duplicateGuard.reason, 'already_sent');
 
-    // Enable approved template mode & test Super Admin manual resend
-    await req('/api/admin/reports/config', {
-      method: 'PATCH',
-      token: adminToken,
-      body: {
-        templateName: 'royaal_daily_business_report',
-        templateLang: 'en_US',
-        useTemplate: true
-      }
-    });
-
+    // Super Admin manual resend delivers again via WhatsApp Web
     const resendB = await req(`/api/admin/reports/${gymB.id}/resend`, {
       method: 'POST',
       token: adminToken,
@@ -711,23 +662,24 @@ test('Daily 10 PM IST business report aggregation, Meta Cloud API retry, templat
     });
     assert.equal(resendB.status, 200);
     assert.equal(resendB.data.ok, true);
-    const lastMetaCall = capturedCalls[capturedCalls.length - 1];
-    assert.equal(lastMetaCall.auth, 'Bearer TEST_META_TOKEN');
-    assert.equal(lastMetaCall.body.type, 'template');
-    assert.equal(lastMetaCall.body.template.name, 'royaal_daily_business_report');
-    assert.equal(lastMetaCall.body.template.components[0].parameters.length, 9);
-    assert.equal(lastMetaCall.body.to, '919876540002');
+    assert.equal(resendB.data.report.provider, 'whatsapp_web');
+    assert.equal(sentReports.length, 3);
+    assert.equal(sentReports[2].jid, '919876540002@s.whatsapp.net');
 
-    // Super Admin monitoring endpoint
+    // Super Admin monitoring endpoint (no Meta Cloud config exposed)
     const adminRepRes = await req(`/api/admin/reports?date=${dateStr}`, { token: adminToken });
     assert.equal(adminRepRes.status, 200);
+    assert.equal(adminRepRes.data.metaConfig, undefined);
     assert.ok(adminRepRes.data.summary.deliveredCount >= 2);
     const adminRowA = adminRepRes.data.gymStatuses.find((g) => g.tenantId === gymA.id);
     assert.equal(adminRowA.report.todays_collection, 5500);
+    assert.equal(adminRowA.businessType, 'gym');
 
     // Owner Daily Reports endpoints & strict isolation
     const ownerReportsB = await req('/api/owner/reports', { token: tokenB });
     assert.equal(ownerReportsB.status, 200);
+    assert.equal(ownerReportsB.data.metaConfigured, undefined);
+    assert.equal(ownerReportsB.data.preset.key, 'gym');
     assert.equal(ownerReportsB.data.reports.length, 1);
     assert.equal(ownerReportsB.data.reports[0].tenant_id, gymB.id);
     assert.equal(ownerReportsB.data.livePreview.totalMembers, 1);
@@ -748,31 +700,8 @@ test('Daily 10 PM IST business report aggregation, Meta Cloud API retry, templat
     assert.ok(task);
     if (task.stop) task.stop();
   } finally {
-    if (prevBaseEnv === undefined) {
-      delete process.env.META_WA_BASE_URL;
-    } else {
-      process.env.META_WA_BASE_URL = prevBaseEnv;
-    }
-    db.prepare("DELETE FROM platform_settings WHERE id = 'default'").run();
-    if (originalPlatformSettings) {
-      db.prepare(
-        `INSERT INTO platform_settings (
-           id, meta_access_token, meta_phone_number_id, meta_api_version,
-           meta_template_name, meta_template_lang, meta_use_template, allow_wa_web_fallback, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      ).run(
-        originalPlatformSettings.id,
-        originalPlatformSettings.meta_access_token,
-        originalPlatformSettings.meta_phone_number_id,
-        originalPlatformSettings.meta_api_version,
-        originalPlatformSettings.meta_template_name,
-        originalPlatformSettings.meta_template_lang,
-        originalPlatformSettings.meta_use_template,
-        originalPlatformSettings.allow_wa_web_fallback,
-        originalPlatformSettings.updated_at
-      );
-    }
-    await new Promise((resolve) => mockMetaServer.close(resolve));
+    setSessionForTest(gymA.id, null);
+    setSessionForTest(gymB.id, null);
   }
 });
 
@@ -985,8 +914,7 @@ test('WhatsApp Web rejects unregistered numbers instead of logging false-positiv
       tenantId
     );
     const failedReport = await sendAndRecordTenantDailyReport(tenantId, {
-      reportDate: getIstNow().dateStr,
-      metaConfigOverride: { accessToken: '', phoneNumberId: '', allowWaWebFallback: true }
+      reportDate: getIstNow().dateStr
     });
     assert.equal(failedReport.delivery.ok, false);
     assert.equal(failedReport.report.status, 'failed');
@@ -1016,5 +944,281 @@ test('WhatsApp Web rejects unregistered numbers instead of logging false-positiv
     assert.equal(sentCalls[1].jid, '919791471277@s.whatsapp.net');
   } finally {
     setSessionForTest(tenantId, null);
+  }
+});
+
+test('Multi-business presets (gym, tailoring, hotel, salon), workflow_status, extra_data isolation, and preset daily reports', async () => {
+  const uniq = Date.now() + 10;
+  const { dateStr } = getIstNow();
+
+  // 1. Public presets endpoint returns shared registry
+  const presetsRes = await req('/api/presets');
+  assert.equal(presetsRes.status, 200);
+  assert.ok(presetsRes.data.presets.gym);
+  assert.ok(presetsRes.data.presets.tailoring);
+  assert.ok(presetsRes.data.presets.hotel);
+  assert.ok(presetsRes.data.presets.salon);
+  assert.ok(presetsRes.data.presets.generic);
+  assert.deepEqual(presetsRes.data.presets.tailoring.workflowStatuses, [
+    'Pending',
+    'Cutting',
+    'Stitching',
+    'Ready',
+    'Delivered'
+  ]);
+  assert.deepEqual(
+    presetsRes.data.presets.hotel.extraFields.map((f) => f.key),
+    ['room_number', 'guests_count']
+  );
+
+  const adminLogin = await req('/api/auth/login', {
+    method: 'POST',
+    body: { email: 'admin@gymsaas.local', password: process.env.ADMIN_PASSWORD || 'Admin@123' }
+  });
+  assert.equal(adminLogin.status, 200);
+  const adminToken = adminLogin.data.token;
+
+  // Reject invalid businessType cleanly
+  const badPreset = await req('/api/admin/tenants', {
+    method: 'POST',
+    token: adminToken,
+    body: {
+      businessType: 'spaceship_repair',
+      gymName: 'Invalid Shop',
+      ownerName: 'Test',
+      ownerPhone: '9876543210',
+      email: `bad_${uniq}@test.local`,
+      password: 'Password123'
+    }
+  });
+  assert.equal(badPreset.status, 400);
+
+  // 2. Create Tailoring Shop (Tanglish) & Hotel / Lodge (English)
+  const tailorRes = await req('/api/admin/tenants', {
+    method: 'POST',
+    token: adminToken,
+    body: {
+      businessType: 'tailoring',
+      messageLanguage: 'tanglish',
+      gymName: 'Kaveri Tailors',
+      ownerName: 'Meena',
+      ownerPhone: '9876511111',
+      ownerWhatsappNumber: '9876511111',
+      email: `tailor_${uniq}@test.local`,
+      password: 'Password123'
+    }
+  });
+  assert.equal(tailorRes.status, 201);
+  const tailorTenant = tailorRes.data.tenant;
+  createdTenantIds.push(tailorTenant.id);
+  assert.equal(tailorTenant.business_type, 'tailoring');
+  assert.equal(tailorTenant.message_language, 'tanglish');
+  assert.match(tailorTenant.ready_template, /ready-aa irukku pickup-ku/i);
+
+  const hotelRes = await req('/api/admin/tenants', {
+    method: 'POST',
+    token: adminToken,
+    body: {
+      businessType: 'hotel',
+      messageLanguage: 'english',
+      gymName: 'Marina Residency',
+      ownerName: 'Suresh',
+      ownerPhone: '9876522222',
+      ownerWhatsappNumber: '9876522222',
+      email: `hotel_${uniq}@test.local`,
+      password: 'Password123'
+    }
+  });
+  assert.equal(hotelRes.status, 201);
+  const hotelTenant = hotelRes.data.tenant;
+  createdTenantIds.push(hotelTenant.id);
+  assert.equal(hotelTenant.business_type, 'hotel');
+  assert.equal(hotelTenant.message_language, 'english');
+  assert.match(hotelTenant.daily_checkin_template, /Room \{\{extra\.room_number\}\}/);
+
+  const tailorLogin = await req('/api/auth/login', {
+    method: 'POST',
+    body: { email: `tailor_${uniq}@test.local`, password: 'Password123' }
+  });
+  const tailorToken = tailorLogin.data.token;
+
+  const hotelLogin = await req('/api/auth/login', {
+    method: 'POST',
+    body: { email: `hotel_${uniq}@test.local`, password: 'Password123' }
+  });
+  const hotelToken = hotelLogin.data.token;
+
+  // Verify /api/owner/overview returns active preset dynamically
+  const tailorOv = await req('/api/owner/overview', { token: tailorToken });
+  assert.equal(tailorOv.status, 200);
+  assert.equal(tailorOv.data.preset.key, 'tailoring');
+  assert.equal(tailorOv.data.preset.recordSingular, 'Order');
+
+  // 3. Store & retrieve workflow_status + extra_data JSON fields
+  const orderCreate = await req('/api/owner/clients', {
+    method: 'POST',
+    token: tailorToken,
+    body: {
+      name: 'Kavya',
+      phone: '9840099881',
+      plan: 'Blouse',
+      startDate: dateStr,
+      expiryDate: addDays(dateStr, 4),
+      amount: 1200,
+      paidStatus: 'Pending',
+      workflowStatus: 'Stitching',
+      extraData: {
+        measurements: 'Chest 36, Waist 30, Sleeve 10',
+        trial_date: addDays(dateStr, 2)
+      }
+    }
+  });
+  assert.equal(orderCreate.status, 201);
+  const order = orderCreate.data.client;
+  assert.equal(order.workflow_status, 'Stitching');
+  assert.equal(order.extraData.measurements, 'Chest 36, Waist 30, Sleeve 10');
+  assert.equal(typeof order.extra_data, 'string');
+  assert.equal(JSON.parse(order.extra_data).trial_date, addDays(dateStr, 2));
+
+  // Invalid stage for Tailoring is rejected
+  const badStage = await req(`/api/owner/clients/${order.id}/workflow`, {
+    method: 'POST',
+    token: tailorToken,
+    body: { workflowStatus: 'Checked-In' }
+  });
+  assert.equal(badStage.status, 400);
+
+  // Hotel creates a booking with numeric guests_count coercion
+  const bookingCreate = await req('/api/owner/clients', {
+    method: 'POST',
+    token: hotelToken,
+    body: {
+      name: 'Arvind Kumar',
+      phone: '9840099882',
+      plan: 'Deluxe',
+      startDate: dateStr,
+      expiryDate: addDays(dateStr, 2),
+      amount: 4500,
+      paidStatus: 'Paid',
+      workflowStatus: 'Checked-In',
+      extraData: {
+        room_number: '204',
+        guests_count: '3'
+      }
+    }
+  });
+  assert.equal(bookingCreate.status, 201);
+  const booking = bookingCreate.data.client;
+  assert.equal(booking.workflow_status, 'Checked-In');
+  assert.equal(booking.extraData.room_number, '204');
+  assert.equal(booking.extraData.guests_count, 3);
+
+  // Strict tenant isolation on workflow_status and extra_data
+  const hotelList = await req('/api/owner/clients', { token: hotelToken });
+  assert.equal(hotelList.data.clients.length, 1);
+  assert.equal(hotelList.data.clients[0].id, booking.id);
+
+  const crossTenantPatch = await req(`/api/owner/clients/${order.id}`, {
+    method: 'PATCH',
+    token: hotelToken,
+    body: { workflowStatus: 'Checked-Out' }
+  });
+  assert.equal(crossTenantPatch.status, 404);
+
+  const crossTenantStage = await req(`/api/owner/clients/${order.id}/workflow`, {
+    method: 'POST',
+    token: hotelToken,
+    body: { workflowStatus: 'Checked-Out', sendWhatsApp: true }
+  });
+  assert.equal(crossTenantStage.status, 404);
+
+  // 4. Mock WhatsApp Web delivery for preset templates, Ready Notify, 10 PM daily report & daily dedupe
+  const tailorSent = [];
+  const hotelSent = [];
+  setSessionForTest(tailorTenant.id, {
+    status: 'connected',
+    phone: '919876511111',
+    sock: {
+      onWhatsApp: async (phone) => [{ exists: true, jid: `${phone}@s.whatsapp.net` }],
+      sendMessage: async (jid, payload) => {
+        tailorSent.push({ jid, payload });
+        return { key: { id: `wa_tailor_${tailorSent.length}` } };
+      }
+    }
+  });
+  setSessionForTest(hotelTenant.id, {
+    status: 'connected',
+    phone: '919876522222',
+    sock: {
+      onWhatsApp: async (phone) => [{ exists: true, jid: `${phone}@s.whatsapp.net` }],
+      sendMessage: async (jid, payload) => {
+        hotelSent.push({ jid, payload });
+        return { key: { id: `wa_hotel_${hotelSent.length}` } };
+      }
+    }
+  });
+
+  try {
+    // Tailoring Stage/Ready Notify sends Tanglish pickup alert with garment & balance due
+    const readyRes = await req(`/api/owner/clients/${order.id}/workflow`, {
+      method: 'POST',
+      token: tailorToken,
+      body: { workflowStatus: 'Ready', sendWhatsApp: true }
+    });
+    assert.equal(readyRes.status, 200);
+    assert.equal(readyRes.data.client.workflow_status, 'Ready');
+    assert.equal(readyRes.data.delivery.ok, true);
+    assert.equal(tailorSent.length, 1);
+    assert.match(tailorSent[0].payload.text, /Kavya/);
+    assert.match(tailorSent[0].payload.text, /Blouse/);
+    assert.match(tailorSent[0].payload.text, /Rs\. 1200/);
+    assert.match(tailorSent[0].payload.text, /Kaveri Tailors/);
+
+    // Hotel reminder renders {{extra.room_number}}, {{extra.guests_count}}, {{service}}, {{due_date}}, {{shop}}
+    const hotelRemind = await req(`/api/owner/clients/${booking.id}/remind`, {
+      method: 'POST',
+      token: hotelToken,
+      body: { reason: 'expiring', language: 'english' }
+    });
+    assert.equal(hotelRemind.status, 200);
+    assert.equal(hotelRemind.data.delivery.ok, true);
+    assert.equal(hotelSent.length, 1);
+    assert.match(hotelSent[0].payload.text, /Room 204/);
+    assert.match(hotelSent[0].payload.text, /Deluxe/);
+    assert.match(hotelSent[0].payload.text, /Marina Residency/);
+
+    // last_reminded_date deduplication prevents duplicate daily reminder same day
+    const dedupBatch = await runTenantDailyReminders(hotelTenant, {
+      todayStr: dateStr,
+      dedupeToday: true,
+      delayMinMs: 0,
+      delayMaxMs: 0
+    });
+    assert.equal(dedupBatch.matched, 0);
+
+    // 10 PM daily business reports render preset-specific headings via WhatsApp Web
+    const tailorReport = await sendAndRecordTenantDailyReport(tailorTenant.id, {
+      reportDate: dateStr,
+      windowEndTimeIst: '23:59:59'
+    });
+    assert.equal(tailorReport.ok, true);
+    assert.equal(tailorReport.report.provider, 'whatsapp_web');
+    assert.match(tailorReport.report.message_body, /TAILORING SHOP – DAILY REPORT/);
+    assert.match(tailorReport.report.message_body, /Total Orders: 1/);
+    assert.match(tailorReport.report.message_body, /Deliveries Due \(Next 7 Days\): 1/);
+    assert.match(tailorReport.report.message_body, /Ready: 1/);
+
+    const hotelReport = await sendAndRecordTenantDailyReport(hotelTenant.id, {
+      reportDate: dateStr,
+      windowEndTimeIst: '23:59:59'
+    });
+    assert.equal(hotelReport.ok, true);
+    assert.equal(hotelReport.report.provider, 'whatsapp_web');
+    assert.match(hotelReport.report.message_body, /HOTEL \/ LODGE – DAILY REPORT/);
+    assert.match(hotelReport.report.message_body, /Total Bookings: 1/);
+    assert.match(hotelReport.report.message_body, /Today's Collection: ₹4,500/);
+  } finally {
+    setSessionForTest(tailorTenant.id, null);
+    setSessionForTest(hotelTenant.id, null);
   }
 });

@@ -44,9 +44,8 @@ export function addDays(dateStr, days) {
   return dt.toISOString().slice(0, 10);
 }
 
+import { renderPresetTemplate } from './businessPresets.js';
+
 export function renderTemplate(template, vars) {
-  return String(template || '').replace(/\{\{\s*(\w+)\s*\}\}/g, (_, key) => {
-    const val = vars[key];
-    return val !== undefined && val !== null ? String(val) : '';
-  });
+  return renderPresetTemplate(template, vars);
 }

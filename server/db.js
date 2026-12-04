@@ -17,6 +17,7 @@ db.exec(`
 
   CREATE TABLE IF NOT EXISTS tenants (
     id TEXT PRIMARY KEY,
+    business_type TEXT NOT NULL DEFAULT 'gym',
     gym_name TEXT NOT NULL,
     owner_name TEXT NOT NULL,
     owner_phone TEXT NOT NULL,
@@ -34,7 +35,10 @@ db.exec(`
     last_report_run_date TEXT,
     reminder_template TEXT NOT NULL DEFAULT 'Hi {{name}}, unga {{plan}} membership {{expiry}} anniku mudiyudhu. Renew panna indha message-ku reply pannunga. - {{gym}}',
     daily_checkin_template TEXT NOT NULL DEFAULT 'Good morning {{name}}! Daily workout miss pannadhinga—gym-ku regular-aa vaanga. See you at {{gym}} today!',
+    ready_template TEXT,
     expiry_template TEXT NOT NULL DEFAULT 'Hi {{name}}, unga {{plan}} membership {{expiry}} anniku mudiyudhu. Renew panna indha message-ku reply pannunga. - {{gym}}',
+    pending_template TEXT,
+    expired_template TEXT,
     paid_template TEXT NOT NULL DEFAULT 'Hi {{name}}, unga {{plan}} membership payment (Rs. {{amount}}) received! New expiry: {{expiry}}. Thank you! - {{gym}}',
     message_language TEXT NOT NULL DEFAULT 'tanglish',
     custom_notify_phone TEXT,
@@ -64,6 +68,8 @@ db.exec(`
     expiry_date TEXT NOT NULL,
     amount INTEGER NOT NULL DEFAULT 0,
     paid_status TEXT NOT NULL DEFAULT 'Pending' CHECK (paid_status IN ('Paid', 'Pending')),
+    workflow_status TEXT,
+    extra_data TEXT,
     opt_in INTEGER NOT NULL DEFAULT 1,
     last_reminded_date TEXT,
     last_paid_at TEXT,
@@ -99,18 +105,6 @@ db.exec(`
 
   CREATE INDEX IF NOT EXISTS idx_payments_tenant_date ON payments(tenant_id, paid_at DESC);
 
-  CREATE TABLE IF NOT EXISTS platform_settings (
-    id TEXT PRIMARY KEY DEFAULT 'default',
-    meta_access_token TEXT,
-    meta_phone_number_id TEXT,
-    meta_api_version TEXT NOT NULL DEFAULT 'v21.0',
-    meta_template_name TEXT,
-    meta_template_lang TEXT NOT NULL DEFAULT 'en_US',
-    meta_use_template INTEGER NOT NULL DEFAULT 0,
-    allow_wa_web_fallback INTEGER NOT NULL DEFAULT 1,
-    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-  );
-
   CREATE TABLE IF NOT EXISTS daily_reports (
     id TEXT PRIMARY KEY,
     tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
@@ -124,7 +118,7 @@ db.exec(`
     expired_memberships INTEGER NOT NULL DEFAULT 0,
     todays_collection INTEGER NOT NULL DEFAULT 0,
     message_body TEXT NOT NULL,
-    provider TEXT NOT NULL DEFAULT 'meta_cloud_api',
+    provider TEXT NOT NULL DEFAULT 'whatsapp_web',
     template_name TEXT,
     meta_message_id TEXT,
     status TEXT NOT NULL CHECK (status IN ('pending', 'sent', 'failed')),
@@ -187,6 +181,26 @@ if (!tenantCols.has('daily_report_enabled')) {
 }
 if (!tenantCols.has('last_report_run_date')) {
   db.exec('ALTER TABLE tenants ADD COLUMN last_report_run_date TEXT');
+}
+if (!tenantCols.has('business_type')) {
+  db.exec("ALTER TABLE tenants ADD COLUMN business_type TEXT NOT NULL DEFAULT 'gym'");
+}
+if (!tenantCols.has('ready_template')) {
+  db.exec('ALTER TABLE tenants ADD COLUMN ready_template TEXT');
+}
+if (!tenantCols.has('pending_template')) {
+  db.exec('ALTER TABLE tenants ADD COLUMN pending_template TEXT');
+}
+if (!tenantCols.has('expired_template')) {
+  db.exec('ALTER TABLE tenants ADD COLUMN expired_template TEXT');
+}
+
+const clientCols = new Set(db.prepare('PRAGMA table_info(clients)').all().map((c) => c.name));
+if (!clientCols.has('workflow_status')) {
+  db.exec('ALTER TABLE clients ADD COLUMN workflow_status TEXT');
+}
+if (!clientCols.has('extra_data')) {
+  db.exec('ALTER TABLE clients ADD COLUMN extra_data TEXT');
 }
 
 export function seedDefaults() {

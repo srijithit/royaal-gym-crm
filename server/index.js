@@ -28,7 +28,16 @@ import {
   sendAndRecordTenantDailyReport,
   startDailyReportScheduler
 } from './dailyReports.js';
-import { getPublicMetaCloudConfig, saveMetaCloudConfig } from './metaWhatsapp.js';
+import {
+  BUSINESS_PRESETS,
+  BUSINESS_PRESET_LIST,
+  buildTemplateVars,
+  getBusinessPreset,
+  getPresetTemplate,
+  isValidBusinessType,
+  parseExtraData,
+  sanitizeExtraData
+} from './businessPresets.js';
 import { getIstNow, newId, normalizePhone, renderTemplate } from './utils.js';
 
 const UPLOADS_DIR = path.resolve(process.cwd(), 'data', 'uploads');
@@ -96,6 +105,22 @@ function saveTenantLogoBuffer(tenantId, file, existingRelPath = null) {
   return path.join('data', 'uploads', tenantId, filename);
 }
 
+function serializeClient(row) {
+  if (!row) return row;
+  return {
+    ...row,
+    extraData: parseExtraData(row.extra_data)
+  };
+}
+
+function serializeTenant(row) {
+  if (!row) return row;
+  return {
+    ...row,
+    preset: getBusinessPreset(row.business_type)
+  };
+}
+
 export function createApp() {
   const app = express();
   app.use(cors());
@@ -104,6 +129,13 @@ export function createApp() {
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, ist: getIstNow() });
+  });
+
+  app.get('/api/presets', (_req, res) => {
+    res.json({
+      presets: BUSINESS_PRESETS,
+      presetList: BUSINESS_PRESET_LIST
+    });
   });
 
   // --- Auth ---
@@ -138,7 +170,7 @@ export function createApp() {
         name: user.name,
         tenantId: user.tenant_id
       },
-      tenant
+      tenant: serializeTenant(tenant)
     });
   });
 
@@ -146,7 +178,7 @@ export function createApp() {
     const tenant = req.user.tenant_id
       ? db.prepare('SELECT * FROM tenants WHERE id = ?').get(req.user.tenant_id)
       : null;
-    res.json({ user: req.user, tenant });
+    res.json({ user: req.user, tenant: serializeTenant(tenant) });
   });
 
   // --- Super Admin (Multi-Tenant Management) ---
@@ -230,6 +262,7 @@ export function createApp() {
 
     const enriched = rows.map((t) => ({
       ...t,
+      preset: getBusinessPreset(t.business_type),
       liveWa: getSessionState(t.id)
     }));
     res.json({ tenants: enriched });
@@ -250,8 +283,24 @@ export function createApp() {
         email,
         password,
         dailyReminderTime = '06:00',
-        dailyReportEnabled = true
+        dailyReportEnabled = true,
+        businessType,
+        business_type,
+        messageLanguage = 'tanglish',
+        dailyCheckinTemplate,
+        readyTemplate,
+        expiryTemplate,
+        pendingTemplate,
+        expiredTemplate,
+        paidTemplate
       } = req.body || {};
+
+      const requestedType = String(businessType ?? business_type ?? 'gym').trim().toLowerCase();
+      if (!isValidBusinessType(requestedType)) {
+        return res.status(400).json({ error: `Invalid businessType: ${requestedType}` });
+      }
+      const preset = getBusinessPreset(requestedType);
+      const lang = messageLanguage === 'english' ? 'english' : 'tanglish';
 
       const cleanEmail = String(email || '').trim().toLowerCase();
       const cleanPhone = normalizePhone(ownerPhone);
@@ -281,15 +330,43 @@ export function createApp() {
       const validTime = /^\d{2}:\d{2}$/.test(dailyReminderTime) ? dailyReminderTime : '06:00';
       const logoPath = req.file ? saveTenantLogoBuffer(tenantId, req.file) : null;
 
+      const tplDaily =
+        dailyCheckinTemplate !== undefined && String(dailyCheckinTemplate).trim()
+          ? String(dailyCheckinTemplate)
+          : getPresetTemplate(requestedType, 'daily_checkin', lang);
+      const tplReady =
+        readyTemplate !== undefined && String(readyTemplate).trim()
+          ? String(readyTemplate)
+          : getPresetTemplate(requestedType, 'ready_alert', lang);
+      const tplExpiry =
+        expiryTemplate !== undefined && String(expiryTemplate).trim()
+          ? String(expiryTemplate)
+          : getPresetTemplate(requestedType, 'expiring', lang);
+      const tplPending =
+        pendingTemplate !== undefined && String(pendingTemplate).trim()
+          ? String(pendingTemplate)
+          : getPresetTemplate(requestedType, 'pending', lang);
+      const tplExpired =
+        expiredTemplate !== undefined && String(expiredTemplate).trim()
+          ? String(expiredTemplate)
+          : getPresetTemplate(requestedType, 'expired', lang);
+      const tplPaid =
+        paidTemplate !== undefined && String(paidTemplate).trim()
+          ? String(paidTemplate)
+          : getPresetTemplate(requestedType, 'paid', lang);
+
       db.exec('BEGIN');
       try {
         db.prepare(
           `INSERT INTO tenants (
-             id, gym_name, owner_name, owner_phone, owner_whatsapp_number, gym_address,
-             email, daily_reminder_time, daily_report_enabled, logo_path
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+             id, business_type, gym_name, owner_name, owner_phone, owner_whatsapp_number, gym_address,
+             email, daily_reminder_time, daily_report_enabled, logo_path, message_language,
+             reminder_template, daily_checkin_template, ready_template, expiry_template,
+             pending_template, expired_template, paid_template
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         ).run(
           tenantId,
+          preset.key,
           gymName.trim(),
           ownerName.trim(),
           cleanPhone,
@@ -298,7 +375,15 @@ export function createApp() {
           cleanEmail,
           validTime,
           reportEnabledFlag,
-          logoPath
+          logoPath,
+          lang,
+          tplExpiry,
+          tplDaily,
+          tplReady,
+          tplExpiry,
+          tplPending,
+          tplExpired,
+          tplPaid
         );
 
         db.prepare(
@@ -313,7 +398,7 @@ export function createApp() {
       }
 
       const tenant = db.prepare('SELECT * FROM tenants WHERE id = ?').get(tenantId);
-      res.status(201).json({ tenant });
+      res.status(201).json({ tenant: serializeTenant(tenant) });
     }
   );
 
@@ -361,8 +446,32 @@ export function createApp() {
         dailyReminderEnabled,
         dailyReportEnabled,
         newPassword,
-        removeLogo
+        removeLogo,
+        businessType,
+        business_type,
+        messageLanguage,
+        dailyCheckinTemplate,
+        readyTemplate,
+        expiryTemplate,
+        pendingTemplate,
+        expiredTemplate,
+        paidTemplate
       } = req.body || {};
+
+      const rawType = businessType ?? business_type;
+      let nextBusinessType = existing.business_type || 'gym';
+      if (rawType !== undefined) {
+        const cleanedType = String(rawType).trim().toLowerCase();
+        if (!isValidBusinessType(cleanedType)) {
+          return res.status(400).json({ error: `Invalid businessType: ${cleanedType}` });
+        }
+        nextBusinessType = cleanedType;
+      }
+
+      const nextLang =
+        messageLanguage === 'english' || messageLanguage === 'tanglish'
+          ? messageLanguage
+          : existing.message_language || 'tanglish';
 
       const nextGymName = gymName !== undefined ? String(gymName).trim() : existing.gym_name;
       if (!nextGymName) {
@@ -435,15 +544,34 @@ export function createApp() {
         nextLogoPath = null;
       }
 
+      const nextDailyCheckinTpl =
+        dailyCheckinTemplate !== undefined
+          ? String(dailyCheckinTemplate)
+          : existing.daily_checkin_template;
+      const nextReadyTpl =
+        readyTemplate !== undefined ? String(readyTemplate) : existing.ready_template;
+      const nextExpiryTpl =
+        expiryTemplate !== undefined ? String(expiryTemplate) : existing.expiry_template;
+      const nextPendingTpl =
+        pendingTemplate !== undefined ? String(pendingTemplate) : existing.pending_template;
+      const nextExpiredTpl =
+        expiredTemplate !== undefined ? String(expiredTemplate) : existing.expired_template;
+      const nextPaidTpl =
+        paidTemplate !== undefined ? String(paidTemplate) : existing.paid_template;
+
       db.exec('BEGIN');
       try {
         db.prepare(
           `UPDATE tenants
-           SET gym_name = ?, owner_name = ?, owner_phone = ?, owner_whatsapp_number = ?,
+           SET business_type = ?, gym_name = ?, owner_name = ?, owner_phone = ?, owner_whatsapp_number = ?,
                gym_address = ?, email = ?, status = ?, daily_reminder_time = ?,
-               daily_reminder_enabled = ?, daily_report_enabled = ?, logo_path = ?
+               daily_reminder_enabled = ?, daily_report_enabled = ?, logo_path = ?,
+               message_language = ?, daily_checkin_template = ?, ready_template = ?,
+               expiry_template = ?, reminder_template = ?, pending_template = ?,
+               expired_template = ?, paid_template = ?
            WHERE id = ?`
         ).run(
+          nextBusinessType,
           nextGymName,
           nextOwnerName,
           nextOwnerPhone,
@@ -455,6 +583,14 @@ export function createApp() {
           nextEnabled,
           nextReportEnabled,
           nextLogoPath,
+          nextLang,
+          nextDailyCheckinTpl,
+          nextReadyTpl,
+          nextExpiryTpl,
+          nextExpiryTpl,
+          nextPendingTpl,
+          nextExpiredTpl,
+          nextPaidTpl,
           id
         );
 
@@ -481,7 +617,7 @@ export function createApp() {
       }
 
       const updated = db.prepare('SELECT * FROM tenants WHERE id = ?').get(id);
-      res.json({ tenant: updated });
+      res.json({ tenant: serializeTenant(updated) });
     }
   );
 
@@ -511,14 +647,19 @@ export function createApp() {
 
     const gymStatuses = tenants.map((t) => {
       const report = byTenant.get(t.id) || null;
+      const preset = getBusinessPreset(t.business_type);
       return {
         tenantId: t.id,
+        businessType: preset.key,
+        presetLabel: preset.label,
+        dailyReportLabels: preset.dailyReportLabels,
         gymName: t.gym_name,
         ownerName: t.owner_name,
         ownerWhatsappNumber: t.owner_whatsapp_number || null,
         status: t.status,
         dailyReportEnabled: Boolean(t.daily_report_enabled),
         logoPath: t.logo_path || null,
+        liveWa: getSessionState(t.id),
         report
       };
     });
@@ -529,7 +670,7 @@ export function createApp() {
 
     const recentHistory = db
       .prepare(
-        `SELECT dr.*, t.gym_name, t.owner_name
+        `SELECT dr.*, t.gym_name, t.owner_name, t.business_type
          FROM daily_reports dr
          JOIN tenants t ON t.id = dr.tenant_id
          ORDER BY dr.report_date DESC, dr.generated_at DESC
@@ -548,14 +689,8 @@ export function createApp() {
         lastGeneratedAt
       },
       gymStatuses,
-      recentHistory,
-      metaConfig: getPublicMetaCloudConfig()
+      recentHistory
     });
-  });
-
-  app.patch('/api/admin/reports/config', requireAuth, requireAdmin, (req, res) => {
-    const updated = saveMetaCloudConfig(req.body || {});
-    res.json({ metaConfig: updated });
   });
 
   app.post('/api/admin/reports/run-all', requireAuth, requireAdmin, async (req, res) => {
@@ -593,6 +728,7 @@ export function createApp() {
   app.get('/api/owner/overview', requireAuth, requireOwner, (req, res) => {
     const tenantId = req.user.tenant_id;
     const tenant = db.prepare('SELECT * FROM tenants WHERE id = ?').get(tenantId);
+    const preset = getBusinessPreset(tenant?.business_type);
     const { dateStr } = getIstNow();
     const clients = db.prepare('SELECT * FROM clients WHERE tenant_id = ?').all(tenantId);
 
@@ -600,8 +736,19 @@ export function createApp() {
     const expired = clients.filter((c) => c.expiry_date < dateStr).length;
     const pending = clients.filter((c) => c.paid_status === 'Pending').length;
 
+    let workflowCounts = null;
+    if (Array.isArray(preset.workflowStatuses) && preset.workflowStatuses.length > 0) {
+      workflowCounts = {};
+      for (const s of preset.workflowStatuses) workflowCounts[s] = 0;
+      for (const c of clients) {
+        const st = c.workflow_status || preset.workflowStatuses[0];
+        workflowCounts[st] = (workflowCounts[st] || 0) + 1;
+      }
+    }
+
     res.json({
-      tenant,
+      tenant: serializeTenant(tenant),
+      preset,
       ist: getIstNow(),
       whatsapp: getSessionState(tenantId),
       batchProtection: getBatchProtectionState(tenantId),
@@ -609,7 +756,8 @@ export function createApp() {
         total: clients.length,
         active,
         expired,
-        pending
+        pending,
+        workflowCounts
       }
     });
   });
@@ -627,7 +775,10 @@ export function createApp() {
       dailyReportEnabled,
       reminderTemplate,
       dailyCheckinTemplate,
+      readyTemplate,
       expiryTemplate,
+      pendingTemplate,
+      expiredTemplate,
       paidTemplate,
       messageLanguage,
       customNotifyPhone
@@ -667,13 +818,23 @@ export function createApp() {
         ? messageLanguage
         : existing.message_language || 'tanglish';
 
+    const nextExpiryTpl =
+      expiryTemplate !== undefined ? String(expiryTemplate) : existing.expiry_template;
+    const nextReminderTpl =
+      reminderTemplate !== undefined
+        ? String(reminderTemplate)
+        : expiryTemplate !== undefined
+          ? String(expiryTemplate)
+          : existing.reminder_template;
+
     db.prepare(
       `UPDATE tenants
        SET gym_name = ?, owner_phone = ?, owner_whatsapp_number = ?,
            daily_reminder_enabled = ?, daily_reminder_time = ?,
            reminder_days_before = ?, daily_report_enabled = ?,
-           reminder_template = ?, daily_checkin_template = ?,
-           expiry_template = ?, paid_template = ?, message_language = ?, custom_notify_phone = ?
+           reminder_template = ?, daily_checkin_template = ?, ready_template = ?,
+           expiry_template = ?, pending_template = ?, expired_template = ?,
+           paid_template = ?, message_language = ?, custom_notify_phone = ?
        WHERE id = ?`
     ).run(
       gymName ? String(gymName).trim() : existing.gym_name,
@@ -683,11 +844,14 @@ export function createApp() {
       nextTime,
       nextDays,
       nextReportEnabled,
-      reminderTemplate !== undefined ? String(reminderTemplate) : existing.reminder_template,
+      nextReminderTpl,
       dailyCheckinTemplate !== undefined
         ? String(dailyCheckinTemplate)
         : existing.daily_checkin_template,
-      expiryTemplate !== undefined ? String(expiryTemplate) : existing.expiry_template,
+      readyTemplate !== undefined ? String(readyTemplate) : existing.ready_template,
+      nextExpiryTpl,
+      pendingTemplate !== undefined ? String(pendingTemplate) : existing.pending_template,
+      expiredTemplate !== undefined ? String(expiredTemplate) : existing.expired_template,
       paidTemplate !== undefined ? String(paidTemplate) : existing.paid_template,
       nextLang,
       customNotifyPhone !== undefined ? normalizePhone(customNotifyPhone) : existing.custom_notify_phone,
@@ -695,7 +859,7 @@ export function createApp() {
     );
 
     const updated = db.prepare('SELECT * FROM tenants WHERE id = ?').get(tenantId);
-    res.json({ tenant: updated });
+    res.json({ tenant: serializeTenant(updated) });
   });
 
   app.post(
@@ -813,7 +977,7 @@ export function createApp() {
       );
       const inbound = matching.filter((m) => m.direction === 'inbound');
       return {
-        ...c,
+        ...serializeClient(c),
         inbound_count: inbound.length,
         has_payment_reply: inbound.some((m) => m.payment_signal === 1),
         latest_inbound_text: inbound[0]?.message_body || null,
@@ -826,14 +990,20 @@ export function createApp() {
   });
 
   app.post('/api/owner/clients', requireAuth, requireOwner, (req, res) => {
+    const tenant = db.prepare('SELECT * FROM tenants WHERE id = ?').get(req.user.tenant_id);
+    const preset = getBusinessPreset(tenant?.business_type);
     const {
       name,
       phone,
-      plan = 'Monthly',
+      plan,
       startDate,
       expiryDate,
-      amount = 1500,
+      amount,
       paidStatus = 'Pending',
+      workflowStatus,
+      workflow_status,
+      extraData,
+      extra_data,
       optIn = true,
       notes = ''
     } = req.body || {};
@@ -843,24 +1013,54 @@ export function createApp() {
       return res.status(400).json({ error: 'name, phone, startDate, and expiryDate are required' });
     }
 
+    const serviceValue =
+      plan !== undefined && String(plan).trim()
+        ? String(plan).trim()
+        : preset.serviceOptions[0] || 'Standard';
+
+    const requestedStage = workflowStatus ?? workflow_status;
+    let resolvedStage = null;
+    if (Array.isArray(preset.workflowStatuses) && preset.workflowStatuses.length > 0) {
+      if (requestedStage !== undefined && requestedStage !== null && String(requestedStage).trim()) {
+        const cleanStage = String(requestedStage).trim();
+        if (!preset.workflowStatuses.includes(cleanStage)) {
+          return res.status(400).json({
+            error: `Invalid workflowStatus "${cleanStage}" for ${preset.label}`
+          });
+        }
+        resolvedStage = cleanStage;
+      } else {
+        resolvedStage = preset.workflowStatuses[0];
+      }
+    }
+
+    const { jsonString: extraDataJson } = sanitizeExtraData(
+      preset.key,
+      extraData !== undefined ? extraData : extra_data
+    );
+
     const id = newId('cli');
     const status = paidStatus === 'Paid' ? 'Paid' : 'Pending';
     const paidAtIso = status === 'Paid' ? new Date().toISOString() : null;
-    const numericAmount = Number(amount || 0);
+    const numericAmount = Number(amount ?? preset.ui?.defaultAmount ?? 1500);
 
     db.prepare(
-      `INSERT INTO clients (id, tenant_id, name, phone, plan, start_date, expiry_date, amount, paid_status, opt_in, last_paid_at, notes)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      `INSERT INTO clients (
+         id, tenant_id, name, phone, plan, start_date, expiry_date, amount,
+         paid_status, workflow_status, extra_data, opt_in, last_paid_at, notes
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
       id,
       req.user.tenant_id,
       String(name).trim(),
       cleanPhone,
-      String(plan).trim(),
+      serviceValue,
       String(startDate),
       String(expiryDate),
       numericAmount,
       status,
+      resolvedStage,
+      extraDataJson,
       optIn ? 1 : 0,
       paidAtIso,
       String(notes || '')
@@ -877,10 +1077,12 @@ export function createApp() {
     }
 
     const client = db.prepare('SELECT * FROM clients WHERE id = ?').get(id);
-    res.status(201).json({ client });
+    res.status(201).json({ client: serializeClient(client) });
   });
 
   app.patch('/api/owner/clients/:id', requireAuth, requireOwner, (req, res) => {
+    const tenant = db.prepare('SELECT * FROM tenants WHERE id = ?').get(req.user.tenant_id);
+    const preset = getBusinessPreset(tenant?.business_type);
     const existing = db
       .prepare('SELECT * FROM clients WHERE id = ? AND tenant_id = ?')
       .get(req.params.id, req.user.tenant_id);
@@ -889,8 +1091,21 @@ export function createApp() {
       return res.status(404).json({ error: 'Client not found' });
     }
 
-    const { name, phone, plan, startDate, expiryDate, amount, paidStatus, optIn, notes } =
-      req.body || {};
+    const {
+      name,
+      phone,
+      plan,
+      startDate,
+      expiryDate,
+      amount,
+      paidStatus,
+      workflowStatus,
+      workflow_status,
+      extraData,
+      extra_data,
+      optIn,
+      notes
+    } = req.body || {};
 
     const nextPaidStatus =
       paidStatus === 'Paid' ? 'Paid' : paidStatus === 'Pending' ? 'Pending' : existing.paid_status;
@@ -898,10 +1113,40 @@ export function createApp() {
     const becamePaid = existing.paid_status !== 'Paid' && nextPaidStatus === 'Paid';
     const nextLastPaidAt = becamePaid ? new Date().toISOString() : existing.last_paid_at;
 
+    const rawStage = workflowStatus !== undefined ? workflowStatus : workflow_status;
+    let nextStage = existing.workflow_status;
+    if (rawStage !== undefined) {
+      if (rawStage === null || String(rawStage).trim() === '') {
+        nextStage = null;
+      } else {
+        const cleanStage = String(rawStage).trim();
+        if (
+          Array.isArray(preset.workflowStatuses) &&
+          preset.workflowStatuses.length > 0 &&
+          !preset.workflowStatuses.includes(cleanStage)
+        ) {
+          return res.status(400).json({
+            error: `Invalid workflowStatus "${cleanStage}" for ${preset.label}`
+          });
+        }
+        nextStage = cleanStage;
+      }
+    }
+
+    let nextExtraJson = existing.extra_data;
+    if (extraData !== undefined || extra_data !== undefined) {
+      const { jsonString } = sanitizeExtraData(
+        preset.key,
+        extraData !== undefined ? extraData : extra_data
+      );
+      nextExtraJson = jsonString;
+    }
+
     db.prepare(
       `UPDATE clients
        SET name = ?, phone = ?, plan = ?, start_date = ?, expiry_date = ?,
-           amount = ?, paid_status = ?, opt_in = ?, last_paid_at = ?, notes = ?
+           amount = ?, paid_status = ?, workflow_status = ?, extra_data = ?,
+           opt_in = ?, last_paid_at = ?, notes = ?
        WHERE id = ? AND tenant_id = ?`
     ).run(
       name ? String(name).trim() : existing.name,
@@ -911,6 +1156,8 @@ export function createApp() {
       expiryDate || existing.expiry_date,
       nextAmount,
       nextPaidStatus,
+      nextStage,
+      nextExtraJson,
       optIn === undefined ? existing.opt_in : optIn ? 1 : 0,
       nextLastPaidAt,
       notes !== undefined ? String(notes) : existing.notes,
@@ -929,12 +1176,89 @@ export function createApp() {
     }
 
     const updated = db.prepare('SELECT * FROM clients WHERE id = ?').get(existing.id);
-    res.json({ client: updated });
+    res.json({ client: serializeClient(updated) });
+  });
+
+  app.post('/api/owner/clients/:id/workflow', requireAuth, requireOwner, async (req, res) => {
+    const tenantId = req.user.tenant_id;
+    const tenant = db.prepare('SELECT * FROM tenants WHERE id = ?').get(tenantId);
+    const preset = getBusinessPreset(tenant?.business_type);
+    const client = db
+      .prepare('SELECT * FROM clients WHERE id = ? AND tenant_id = ?')
+      .get(req.params.id, tenantId);
+
+    if (!client) {
+      return res.status(404).json({ error: 'Record not found' });
+    }
+
+    const {
+      workflowStatus,
+      workflow_status,
+      sendWhatsApp = false,
+      recipientPhone,
+      customMessage,
+      language,
+      includeImage = true
+    } = req.body || {};
+
+    const requestedStage = workflowStatus ?? workflow_status;
+    let nextStage = client.workflow_status;
+    if (requestedStage !== undefined) {
+      if (requestedStage === null || String(requestedStage).trim() === '') {
+        nextStage = null;
+      } else {
+        const cleanStage = String(requestedStage).trim();
+        if (
+          Array.isArray(preset.workflowStatuses) &&
+          preset.workflowStatuses.length > 0 &&
+          !preset.workflowStatuses.includes(cleanStage)
+        ) {
+          return res.status(400).json({
+            error: `Invalid workflowStatus "${cleanStage}" for ${preset.label}`
+          });
+        }
+        nextStage = cleanStage;
+      }
+    }
+
+    db.prepare('UPDATE clients SET workflow_status = ? WHERE id = ? AND tenant_id = ?').run(
+      nextStage,
+      client.id,
+      tenantId
+    );
+
+    let updated = db.prepare('SELECT * FROM clients WHERE id = ?').get(client.id);
+    let delivery = null;
+
+    if (sendWhatsApp) {
+      const { dateStr: todayStr } = getIstNow();
+      const targetPhone = normalizePhone(recipientPhone || updated.phone);
+      const messageText = customMessage
+        ? String(customMessage)
+        : renderTemplate(pickTemplate(tenant, 'ready_alert', language), buildTemplateVars(tenant, updated));
+
+      delivery = await sendTenantMessage({
+        tenantId,
+        clientId: updated.id,
+        recipientPhone: targetPhone,
+        messageType: 'stage_ready_alert',
+        text: messageText,
+        imagePath: includeImage ? tenant.header_image_path : null
+      });
+
+      if (delivery.ok) {
+        db.prepare('UPDATE clients SET last_reminded_date = ? WHERE id = ?').run(todayStr, updated.id);
+        updated = db.prepare('SELECT * FROM clients WHERE id = ?').get(client.id);
+      }
+    }
+
+    res.json({ client: serializeClient(updated), delivery });
   });
 
   app.post('/api/owner/clients/:id/mark-paid', requireAuth, requireOwner, async (req, res) => {
     const tenantId = req.user.tenant_id;
     const tenant = db.prepare('SELECT * FROM tenants WHERE id = ?').get(tenantId);
+    const preset = getBusinessPreset(tenant?.business_type);
     const client = db
       .prepare('SELECT * FROM clients WHERE id = ? AND tenant_id = ?')
       .get(req.params.id, tenantId);
@@ -947,6 +1271,7 @@ export function createApp() {
       newExpiry,
       amount,
       paidStatus = 'Paid',
+      workflowStatus,
       sendWhatsApp = true,
       recipientPhone,
       customMessage,
@@ -958,15 +1283,24 @@ export function createApp() {
     const nextExpiry = newExpiry || client.expiry_date;
     const nextAmount = amount !== undefined && amount !== '' ? Number(amount) : client.amount;
     const paidAtIso = nextStatus === 'Paid' ? new Date().toISOString() : client.last_paid_at;
+    let nextStage = client.workflow_status;
+    if (
+      workflowStatus &&
+      Array.isArray(preset.workflowStatuses) &&
+      preset.workflowStatuses.includes(String(workflowStatus).trim())
+    ) {
+      nextStage = String(workflowStatus).trim();
+    }
 
     db.prepare(
       `UPDATE clients
-       SET paid_status = ?, expiry_date = ?, amount = ?, last_paid_at = ?, last_reminded_date = NULL
+       SET paid_status = ?, expiry_date = ?, amount = ?, workflow_status = ?, last_paid_at = ?, last_reminded_date = NULL
        WHERE id = ? AND tenant_id = ?`
     ).run(
       nextStatus,
       nextExpiry,
       nextAmount,
+      nextStage,
       paidAtIso,
       client.id,
       tenantId
@@ -989,13 +1323,7 @@ export function createApp() {
       const targetPhone = normalizePhone(recipientPhone || client.phone);
       const messageText = customMessage
         ? String(customMessage)
-        : renderTemplate(pickTemplate(tenant, 'paid', language), {
-            name: updated.name,
-            plan: updated.plan,
-            amount: updated.amount,
-            expiry: updated.expiry_date,
-            gym: tenant.gym_name
-          });
+        : renderTemplate(pickTemplate(tenant, 'paid', language), buildTemplateVars(tenant, updated));
 
       const primaryDelivery = await sendTenantMessage({
         tenantId,
@@ -1009,7 +1337,7 @@ export function createApp() {
 
       const extraNotify = normalizePhone(tenant.custom_notify_phone);
       if (extraNotify && extraNotify !== targetPhone) {
-        const alertText = `[${tenant.gym_name}] Payment Marked Paid: ${updated.name} (${updated.phone}) - Rs. ${updated.amount}, Expiry: ${updated.expiry_date}`;
+        const alertText = `[${tenant.gym_name}] Payment Marked Paid: ${updated.name} (${updated.phone}) - Rs. ${updated.amount}, ${preset.dueDateLabel}: ${updated.expiry_date}`;
         const copyDelivery = await sendTenantMessage({
           tenantId,
           clientId: updated.id,
@@ -1022,7 +1350,7 @@ export function createApp() {
       }
     }
 
-    res.json({ client: updated, deliveries });
+    res.json({ client: serializeClient(updated), deliveries });
   });
 
   app.delete('/api/owner/clients/:id', requireAuth, requireOwner, (req, res) => {
@@ -1086,7 +1414,10 @@ export function createApp() {
 
     let templateKey = 'expiring';
     let messageType = 'manual_reminder';
-    if (reason === 'pending' || (!reason && client.paid_status === 'Pending' && client.expiry_date >= todayStr)) {
+    if (reason === 'ready_alert' || reason === 'ready') {
+      templateKey = 'ready_alert';
+      messageType = 'stage_ready_alert';
+    } else if (reason === 'pending' || (!reason && client.paid_status === 'Pending' && client.expiry_date >= todayStr)) {
       templateKey = 'pending';
       messageType = 'pending_reminder';
     } else if (reason === 'expired' || (!reason && client.expiry_date < todayStr)) {
@@ -1098,13 +1429,7 @@ export function createApp() {
 
     const text = customMessage
       ? String(customMessage)
-      : renderTemplate(template, {
-          name: client.name,
-          plan: client.plan,
-          expiry: client.expiry_date,
-          amount: client.amount,
-          gym: tenant.gym_name
-        });
+      : renderTemplate(template, buildTemplateVars(tenant, client));
 
     const targetPhone = normalizePhone(recipientPhone || client.phone);
     const outcome = await sendTenantMessage({
@@ -1121,7 +1446,7 @@ export function createApp() {
     }
 
     const updated = db.prepare('SELECT * FROM clients WHERE id = ?').get(client.id);
-    res.json({ client: updated, delivery: outcome });
+    res.json({ client: serializeClient(updated), delivery: outcome });
   });
 
   app.get('/api/owner/clients/:id/chat', requireAuth, requireOwner, (req, res) => {
@@ -1203,7 +1528,7 @@ export function createApp() {
     messages.sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime());
 
     res.json({
-      client,
+      client: serializeClient(client),
       whatsapp: getSessionState(tenantId),
       messages
     });
@@ -1271,6 +1596,7 @@ export function createApp() {
     });
     const messageBody = formatDailyReportMessage({
       gymName: tenant.gym_name,
+      businessType: tenant.business_type,
       reportDate: ist.dateStr,
       metrics: liveMetrics
     });
@@ -1282,8 +1608,8 @@ export function createApp() {
         messageBody
       },
       ist,
-      tenant,
-      metaConfigured: getPublicMetaCloudConfig().configured
+      tenant: serializeTenant(tenant),
+      preset: getBusinessPreset(tenant.business_type)
     });
   });
 

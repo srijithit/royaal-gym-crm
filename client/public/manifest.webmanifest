@@ -1,8 +1,8 @@
 {
   "id": "/",
-  "name": "Royaal Gym Pro",
-  "short_name": "Royaal Gym",
-  "description": "Multi-tenant gym management, attendance reminders, and WhatsApp automation.",
+  "name": "Royaal Tech",
+  "short_name": "Royaal Tech",
+  "description": "Multi-business template preset SaaS with WhatsApp Web automation, reminders, and 10 PM daily reports.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
