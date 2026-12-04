@@ -2,9 +2,27 @@ import React, { useState } from 'react';
 import { ArrowRight, ShieldCheck, MessageSquare, Clock } from 'lucide-react';
 import { api, setToken } from '../api.js';
 
+const REMEMBER_STORAGE_KEY = 'royaal_saved_credentials';
+
+function readSavedCredentials() {
+  try {
+    const raw = localStorage.getItem(REMEMBER_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed.email === 'string' && typeof parsed.password === 'string') {
+      return parsed;
+    }
+  } catch {
+    // Ignore storage read errors
+  }
+  return null;
+}
+
 export default function LoginView({ onLogin }) {
-  const [email, setEmail] = useState('');
-  const [password, setPassword] = useState('');
+  const initialSaved = readSavedCredentials();
+  const [email, setEmail] = useState(initialSaved?.email || '');
+  const [password, setPassword] = useState(initialSaved?.password || '');
+  const [rememberMe, setRememberMe] = useState(Boolean(initialSaved));
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
 
@@ -17,6 +35,19 @@ export default function LoginView({ onLogin }) {
         method: 'POST',
         body: { email, password }
       });
+      if (rememberMe) {
+        try {
+          localStorage.setItem(REMEMBER_STORAGE_KEY, JSON.stringify({ email, password }));
+        } catch {
+          // Ignore storage write errors
+        }
+      } else {
+        try {
+          localStorage.removeItem(REMEMBER_STORAGE_KEY);
+        } catch {
+          // Ignore storage errors
+        }
+      }
       setToken(data.token);
       onLogin(data.user, data.tenant);
     } catch (err) {
@@ -106,6 +137,8 @@ export default function LoginView({ onLogin }) {
               <label className="block text-xs font-medium text-neutral-700 mb-1.5">Email</label>
               <input
                 type="email"
+                name="username"
+                autoComplete="username"
                 required
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
@@ -118,6 +151,8 @@ export default function LoginView({ onLogin }) {
               <label className="block text-xs font-medium text-neutral-700 mb-1.5">Password</label>
               <input
                 type="password"
+                name="password"
+                autoComplete="current-password"
                 required
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
@@ -125,6 +160,26 @@ export default function LoginView({ onLogin }) {
                 className="w-full px-3.5 py-2.5 rounded-xl bg-white border border-neutral-300 text-sm text-[#111214] placeholder:text-neutral-400 focus:outline-none focus:border-[#111214]"
               />
             </div>
+
+            <label className="flex items-center gap-2 text-xs text-neutral-700 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={rememberMe}
+                onChange={(e) => {
+                  const next = e.target.checked;
+                  setRememberMe(next);
+                  if (!next) {
+                    try {
+                      localStorage.removeItem(REMEMBER_STORAGE_KEY);
+                    } catch {
+                      // Ignore storage errors
+                    }
+                  }
+                }}
+                className="w-4 h-4 rounded border-neutral-300 accent-[#111214] cursor-pointer"
+              />
+              <span>Remember username and password</span>
+            </label>
 
             <button
               type="submit"
