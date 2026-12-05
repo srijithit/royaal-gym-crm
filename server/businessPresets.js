@@ -636,3 +636,54 @@ export function formatInternalTeamReminderMessage({
   }
   return lines.join('\n');
 }
+
+function shiftIsoDate(dateStr, days) {
+  if (!dateStr || !/^\d{4}-\d{2}-\d{2}$/.test(String(dateStr))) return '';
+  const [y, m, d] = String(dateStr).split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  dt.setUTCDate(dt.getUTCDate() + Number(days || 0));
+  return dt.toISOString().slice(0, 10);
+}
+
+/**
+ * Formats an owner-triggered WhatsApp message asking a client whether delivery/service
+ * is strictly required on the scheduled date or can be pushed out by N days due to urgent workload.
+ */
+export function formatClientDelayCheckMessage({
+  tenant,
+  client = {},
+  delayDays = 2,
+  language = null
+}) {
+  const preset = getBusinessPreset(tenant?.business_type);
+  const lang =
+    language === 'english'
+      ? 'english'
+      : language === 'tanglish'
+        ? 'tanglish'
+        : tenant?.message_language === 'english'
+          ? 'english'
+          : 'tanglish';
+  const cleanDays = Math.max(1, Math.min(14, Math.round(Number(delayDays || 2))));
+  const dueDate = client?.expiry_date || client?.expiryDate || '';
+  const extendedDate = shiftIsoDate(dueDate, cleanDays);
+  const vars = buildTemplateVars(tenant, client, {
+    delay_days: String(cleanDays),
+    extended_date: extendedDate || dueDate
+  });
+
+  const daysLabel = cleanDays === 1 ? '1 day' : `${cleanDays} days`;
+  const tpl =
+    preset.key === 'tailoring'
+      ? lang === 'english'
+        ? `Hello {{name}}, your {{service}} order delivery is scheduled for {{due_date}}. We currently have urgent workload — do you strictly need it on {{due_date}}, or would extending delivery by ${daysLabel}{{extended_suffix}} be okay for you? Please reply to confirm. - {{shop}}`
+        : `Vanakkam {{name}}! Unga {{service}} order delivery {{due_date}} anniku scheduled-aa irukku. Engalukku ippo urgent work irukku — ungalukku compulsory indha date-la venuma, illa ${daysLabel} thalli{{extended_suffix}} kuduthaalum okay-va? Please reply pannunga. - {{shop}}`
+      : lang === 'english'
+        ? `Hello {{name}}, your {{service}} (${preset.dueDateLabel}: {{due_date}}) is coming up. We currently have an urgent schedule — do you strictly need {{due_date}}, or would shifting by ${daysLabel}{{extended_suffix}} be okay? Please reply to confirm. - {{shop}}`
+        : `Vanakkam {{name}}! Unga {{service}} (${preset.dueDateLabel}: {{due_date}}) varudhu. Engalukku ippo urgent work irukku — compulsory indha date-la venuma, illa ${daysLabel} thalli{{extended_suffix}} kuduthaalum okay-va? Please reply pannunga. - {{shop}}`;
+
+  return renderPresetTemplate(tpl, {
+    ...vars,
+    extended_suffix: extendedDate ? ` (${extendedDate})` : ''
+  });
+}

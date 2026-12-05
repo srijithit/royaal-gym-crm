@@ -35,6 +35,7 @@ import {
   BUSINESS_PRESETS,
   BUSINESS_PRESET_LIST,
   buildTemplateVars,
+  formatClientDelayCheckMessage,
   getBusinessPreset,
   getPresetTemplate,
   isValidBusinessType,
@@ -1632,6 +1633,7 @@ export function createApp() {
       customMessage,
       includeImage = true,
       reason,
+      delayDays = 2,
       language,
       notifyOwner,
       notify_owner,
@@ -1643,7 +1645,9 @@ export function createApp() {
 
     let templateKey = 'expiring';
     let messageType = 'manual_reminder';
-    if (reason === 'ready_alert' || reason === 'ready') {
+    if (reason === 'delay_check') {
+      messageType = 'delay_check_reminder';
+    } else if (reason === 'ready_alert' || reason === 'ready') {
       templateKey = 'ready_alert';
       messageType = 'stage_ready_alert';
     } else if (reason === 'pending' || (!reason && client.paid_status === 'Pending' && client.expiry_date >= todayStr)) {
@@ -1658,7 +1662,14 @@ export function createApp() {
 
     const text = customMessage
       ? String(customMessage)
-      : renderTemplate(template, buildTemplateVars(tenant, client));
+      : reason === 'delay_check'
+        ? formatClientDelayCheckMessage({
+            tenant,
+            client,
+            delayDays: Number(delayDays || 2),
+            language
+          })
+        : renderTemplate(template, buildTemplateVars(tenant, client));
 
     const targetPhone = normalizePhone(recipientPhone || client.phone);
     const outcome = await sendTenantMessage({
@@ -1680,13 +1691,15 @@ export function createApp() {
     let internalDeliveries = [];
     if ((ownerOverride ?? client.notify_owner) || (staffOverride ?? client.notify_staff)) {
       const reasonLabel =
-        templateKey === 'ready_alert'
-          ? 'Ready Alert'
-          : templateKey === 'pending'
-            ? 'Pending Payment'
-            : templateKey === 'expired'
-              ? 'Overdue / Expired'
-              : 'Manual Reminder';
+        reason === 'delay_check'
+          ? `Urgent Delay Check (+${Math.max(1, Number(delayDays || 2))}d)`
+          : templateKey === 'ready_alert'
+            ? 'Ready Alert'
+            : templateKey === 'pending'
+              ? 'Pending Payment'
+              : templateKey === 'expired'
+                ? 'Overdue / Expired'
+                : 'Manual Reminder';
       internalDeliveries = await dispatchInternalAlertsForClient({
         tenant,
         client,

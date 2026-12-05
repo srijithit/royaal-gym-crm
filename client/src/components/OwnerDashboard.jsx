@@ -28,6 +28,7 @@ import {
 import { api } from '../api.js';
 import {
   buildTemplateVars,
+  formatClientDelayCheckMessage,
   formatInternalTeamReminderMessage,
   getBusinessPreset,
   getPresetTemplate,
@@ -66,6 +67,14 @@ function addDaysIso(dateStr, days) {
   const dt = new Date(Date.UTC(y, m - 1, d));
   dt.setUTCDate(dt.getUTCDate() + Number(days || 0));
   return dt.toISOString().slice(0, 10);
+}
+
+function diffDaysIso(fromDateStr, toDateStr) {
+  if (!fromDateStr || !toDateStr) return null;
+  const [fy, fm, fd] = String(fromDateStr).split('-').map(Number);
+  const [ty, tm, td] = String(toDateStr).split('-').map(Number);
+  if (!fy || !fm || !fd || !ty || !tm || !td) return null;
+  return Math.round((Date.UTC(ty, tm - 1, td) - Date.UTC(fy, fm - 1, fd)) / 86400000);
 }
 
 function renderPreview(tpl, vars) {
@@ -208,6 +217,7 @@ export default function OwnerDashboard({ user, onLogout }) {
     language: 'tanglish',
     includeImage: true,
     reason: 'expiring',
+    delayDays: 2,
     notifyOwner: false,
     notifyStaff: false
   });
@@ -774,8 +784,16 @@ export default function OwnerDashboard({ user, onLogout }) {
     }
   }
 
-  function formatClientTemplate(client, reason, language) {
+  function formatClientTemplate(client, reason, language, delayDays = 2) {
     const lang = language === 'english' ? 'english' : 'tanglish';
+    if (reason === 'delay_check') {
+      return formatClientDelayCheckMessage({
+        tenant,
+        client,
+        delayDays,
+        language: lang
+      });
+    }
     const tenantLang = tenant?.message_language === 'english' ? 'english' : 'tanglish';
     let tpl = getPresetTemplate(activePreset.key, reason, lang);
     if (lang === tenantLang) {
@@ -866,19 +884,21 @@ export default function OwnerDashboard({ user, onLogout }) {
     );
   }
 
-  function openRemindModal(client, reasonOverride = null) {
+  function openRemindModal(client, reasonOverride = null, delayDaysOverride = 2) {
     const isExpired = client.expiry_date < today;
     const reason =
       reasonOverride ||
       (isExpired ? 'expired' : client.paid_status === 'Pending' ? 'pending' : 'expiring');
+    const delayDays = delayDaysOverride || 2;
 
     setRemindModal(client);
     setRemindForm({
       recipientPhone: client.phone,
-      customMessage: formatClientTemplate(client, reason, messageLanguage),
+      customMessage: formatClientTemplate(client, reason, messageLanguage, delayDays),
       language: messageLanguage,
-      includeImage: true,
+      includeImage: reason !== 'delay_check',
       reason,
+      delayDays,
       notifyOwner: Boolean(client.notify_owner),
       notifyStaff: Boolean(client.notify_staff)
     });
@@ -1979,19 +1999,38 @@ export default function OwnerDashboard({ user, onLogout }) {
                   ) : (
                     filteredClients.map((c) => {
                       const isExpired = c.expiry_date < today;
+                      const daysLeft = diffDaysIso(today, c.expiry_date);
+                      const isPreDue = daysLeft !== null && daysLeft >= 0 && daysLeft <= 3;
                       const extraEntries = getExtraEntries(c);
                       return (
                         <div key={c.id} className="p-4 space-y-3">
-                          <div className="flex items-center gap-3">
-                            <div className="w-10 h-10 rounded-full bg-neutral-100 border border-neutral-200 text-[#111214] font-semibold text-xs flex items-center justify-center shrink-0">
+                          <div className="flex items-start gap-3">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                openRemindModal(c, isPreDue || !isExpired ? 'delay_check' : null, 2)
+                              }
+                              title="Tap to send WhatsApp message / ask 2 days delay"
+                              className="w-10 h-10 rounded-full bg-neutral-100 border border-neutral-200 text-[#111214] font-semibold text-xs flex items-center justify-center shrink-0 cursor-pointer hover:bg-amber-50 hover:border-amber-300"
+                            >
                               {initials(c.name)}
-                            </div>
+                            </button>
                             <div className="min-w-0 flex-1">
                               <div className="flex items-center justify-between gap-2">
-                                <div className="flex items-center gap-1.5 min-w-0">
-                                  <div className="font-semibold text-sm text-[#111214] truncate">
+                                <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      openRemindModal(
+                                        c,
+                                        isPreDue || !isExpired ? 'delay_check' : null,
+                                        2
+                                      )
+                                    }
+                                    className="font-semibold text-sm text-[#111214] truncate text-left underline decoration-neutral-300 underline-offset-2 cursor-pointer"
+                                  >
                                     {c.name}
-                                  </div>
+                                  </button>
                                   {c.has_payment_reply && c.paid_status === 'Pending' && (
                                     <button
                                       type="button"
@@ -2004,6 +2043,15 @@ export default function OwnerDashboard({ user, onLogout }) {
                                   {c.opt_in === 0 && (
                                     <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-neutral-100 text-neutral-500 shrink-0">
                                       Daily Off
+                                    </span>
+                                  )}
+                                  {isPreDue && (
+                                    <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 shrink-0">
+                                      {daysLeft === 0
+                                        ? 'Due Today'
+                                        : daysLeft === 1
+                                          ? '1d left'
+                                          : `${daysLeft}d left`}
                                     </span>
                                   )}
                                   {Boolean(c.notify_staff) && (
@@ -2027,14 +2075,24 @@ export default function OwnerDashboard({ user, onLogout }) {
                                   {c.paid_status}
                                 </span>
                               </div>
-                              <div className="flex items-center justify-between text-xs text-neutral-500 mt-0.5">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  openRemindModal(
+                                    c,
+                                    isPreDue || !isExpired ? 'delay_check' : null,
+                                    2
+                                  )
+                                }
+                                className="w-full flex items-center justify-between text-xs text-neutral-500 mt-0.5 text-left cursor-pointer"
+                              >
                                 <span className="font-mono tabular-nums">
                                   {c.phone} · {c.plan} (₹{c.amount})
                                 </span>
                                 <span className={`font-mono ${isExpired ? 'text-red-600 font-medium' : ''}`}>
                                   {dueDateLabel}: {c.expiry_date}
                                 </span>
-                              </div>
+                              </button>
                               {(workflowStatuses || extraEntries.length > 0) && (
                                 <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
                                   {workflowStatuses && (
@@ -2097,6 +2155,13 @@ export default function OwnerDashboard({ user, onLogout }) {
                                 {uiCfg.readyActionLabel || 'Ready Notify'}
                               </button>
                             )}
+                            <button
+                              onClick={() => openRemindModal(c, 'delay_check', 2)}
+                              className="flex-1 py-2 rounded-xl border border-amber-300 bg-amber-50 text-xs font-semibold text-amber-800 flex items-center justify-center gap-1"
+                            >
+                              <Clock className="w-3.5 h-3.5" />
+                              Ask +2d
+                            </button>
                             <button
                               onClick={() => openRemindModal(c)}
                               className="flex-1 py-2 rounded-xl border border-neutral-200 bg-neutral-50 text-xs font-medium text-[#111214] flex items-center justify-center gap-1.5"
@@ -2315,6 +2380,14 @@ export default function OwnerDashboard({ user, onLogout }) {
                                       {uiCfg.readyActionLabel || 'Ready Notify'}
                                     </button>
                                   )}
+                                  <button
+                                    onClick={() => openRemindModal(c, 'delay_check', 2)}
+                                    title={`Ask ${c.name} if +2 days delivery extension is okay`}
+                                    className="inline-flex items-center gap-1 text-xs font-medium px-2.5 py-1 rounded-md border border-amber-200 bg-amber-50 hover:bg-amber-100 text-amber-800 transition cursor-pointer"
+                                  >
+                                    <Clock className="w-3 h-3" />
+                                    Ask +2d
+                                  </button>
                                   <button
                                     onClick={() => openRemindModal(c)}
                                     className="inline-flex items-center gap-1 text-xs font-medium px-2.5 py-1 rounded-md border border-neutral-200 bg-neutral-50 hover:bg-neutral-100 text-neutral-700 transition cursor-pointer"
@@ -3417,6 +3490,28 @@ export default function OwnerDashboard({ user, onLogout }) {
               <div ref={chatEndRef} />
             </div>
 
+            {/* Quick delay-check & compose footer */}
+            {waState.status === 'connected' && chatModalClient && (
+              <div className="bg-[#F0F2F5] border-t border-[#E9EDEF] px-3 pt-2 flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setChatReplyText(
+                      formatClientDelayCheckMessage({
+                        tenant,
+                        client: chatModalClient,
+                        delayDays: 2,
+                        language: messageLanguage
+                      })
+                    )
+                  }
+                  className="text-[11px] font-medium px-2.5 py-1 rounded-full border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 cursor-pointer transition"
+                >
+                  Ask: Urgent work — 2 days thalli okay-va?
+                </button>
+              </div>
+            )}
+
             {/* WhatsApp Compose Footer */}
             <form
               onSubmit={handleSendChatReply}
@@ -4175,11 +4270,104 @@ export default function OwnerDashboard({ user, onLogout }) {
 
       {remindModal && (
         <Modal
-          title={`Send Reminder — ${remindModal.name}`}
-          subtitle={`Category: ${remindForm.reason.toUpperCase()} · Edit message or phone number before sending.`}
+          title={`Send Message — ${remindModal.name}`}
+          subtitle={`${dueDateLabel}: ${remindModal.expiry_date} · Choose a quick option or edit message before sending.`}
           onClose={() => setRemindModal(null)}
         >
           <form onSubmit={handleSendOneReminder} className="space-y-3">
+            <div>
+              <label className="block text-xs font-medium text-neutral-700 mb-1.5">
+                Quick Message Option
+              </label>
+              <div className="flex flex-wrap gap-1.5">
+                {[
+                  { id: 'delay_check', label: 'Urgent Work (+2d Delay?)', highlight: true },
+                  { id: 'expiring', label: uiCfg.dueSoonBadge || 'Due Soon' },
+                  { id: 'pending', label: 'Pending Fee' },
+                  { id: 'expired', label: uiCfg.overdueBadge || 'Overdue' },
+                  ...(workflowStatuses
+                    ? [{ id: 'ready_alert', label: uiCfg.readyActionLabel || 'Ready Alert' }]
+                    : [])
+                ].map((opt) => {
+                  const active = remindForm.reason === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() =>
+                        setRemindForm({
+                          ...remindForm,
+                          reason: opt.id,
+                          includeImage: opt.id === 'delay_check' ? false : remindForm.includeImage,
+                          customMessage: formatClientTemplate(
+                            remindModal,
+                            opt.id,
+                            remindForm.language,
+                            remindForm.delayDays || 2
+                          )
+                        })
+                      }
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border cursor-pointer transition ${
+                        active
+                          ? opt.highlight
+                            ? 'bg-amber-600 text-white border-amber-600'
+                            : 'bg-[#111214] text-white border-[#111214]'
+                          : opt.highlight
+                            ? 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100'
+                            : 'bg-white text-neutral-600 border-neutral-200 hover:bg-neutral-50'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {remindForm.reason === 'delay_check' && (
+              <div className="rounded-xl bg-amber-50 border border-amber-200 p-2.5 flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs font-medium text-amber-900">
+                  Extend by:
+                  {remindModal.expiry_date && (
+                    <span className="ml-1.5 font-mono text-[11px] text-amber-700">
+                      ({formatIstDisplayDate(remindModal.expiry_date)} →{' '}
+                      {formatIstDisplayDate(
+                        addDaysIso(remindModal.expiry_date, remindForm.delayDays || 2)
+                      )}
+                      )
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-center gap-1">
+                  {[1, 2, 3, 4].map((d) => (
+                    <button
+                      key={d}
+                      type="button"
+                      onClick={() =>
+                        setRemindForm({
+                          ...remindForm,
+                          delayDays: d,
+                          customMessage: formatClientTemplate(
+                            remindModal,
+                            'delay_check',
+                            remindForm.language,
+                            d
+                          )
+                        })
+                      }
+                      className={`px-2 py-0.5 rounded-md text-[11px] font-semibold border cursor-pointer ${
+                        (remindForm.delayDays || 2) === d
+                          ? 'bg-amber-700 text-white border-amber-700'
+                          : 'bg-white text-amber-800 border-amber-200 hover:bg-amber-100'
+                      }`}
+                    >
+                      +{d}d
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label className="block text-xs font-medium text-neutral-700 mb-1">
@@ -4192,7 +4380,12 @@ export default function OwnerDashboard({ user, onLogout }) {
                     setRemindForm({
                       ...remindForm,
                       language: lang,
-                      customMessage: formatClientTemplate(remindModal, remindForm.reason, lang)
+                      customMessage: formatClientTemplate(
+                        remindModal,
+                        remindForm.reason,
+                        lang,
+                        remindForm.delayDays || 2
+                      )
                     });
                   }}
                   className="w-full px-3 py-2.5 rounded-xl border border-neutral-300 text-sm bg-white focus:outline-none focus:border-[#111214]"

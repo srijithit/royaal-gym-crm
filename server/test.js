@@ -1602,6 +1602,33 @@ test('Pre-delivery 3-day Staff & Owner alert: skips early dates, fires exactly 3
     assert.equal(manualEndpointRes.data.matched, 1);
     assert.equal(manualEndpointRes.data.sent, 1);
     assert.equal(sentMessages.length, 2);
+
+    // 6. Owner manual urgent delay check (+2 days ask) to customer in Tanglish & English
+    sentMessages.length = 0;
+    const delayTanglishRes = await req(`/api/owner/clients/${order.id}/remind`, {
+      method: 'POST',
+      token: ownerToken,
+      body: {
+        reason: 'delay_check',
+        delayDays: 2,
+        language: 'tanglish',
+        includeImage: false,
+        notifyOwner: false,
+        notifyStaff: false
+      }
+    });
+    assert.equal(delayTanglishRes.status, 200);
+    assert.equal(delayTanglishRes.data.delivery.ok, true);
+    assert.equal(sentMessages.length, 1);
+    assert.equal(sentMessages[0].jid, '919876599123@s.whatsapp.net');
+    assert.match(sentMessages[0].payload.text, /urgent work/i);
+    assert.match(sentMessages[0].payload.text, /2 days thalli/i);
+    assert.match(sentMessages[0].payload.text, new RegExp(addDays(newDeliveryIn2Days, 2)));
+
+    const chatRows = db
+      .prepare('SELECT message_body FROM chat_messages WHERE tenant_id = ? AND client_id = ?')
+      .all(tenant.id, order.id);
+    assert.ok(chatRows.some((m) => /urgent work/i.test(m.message_body)));
   } finally {
     clearBatchProtectionForTest(tenant.id);
     setSessionForTest(tenant.id, null);
