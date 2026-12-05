@@ -366,7 +366,8 @@ export async function sendTenantMessage({
   recipientPhone,
   messageType,
   text,
-  imagePath = null
+  imagePath = null,
+  recordChat = true
 }) {
   const cleanPhone = normalizePhone(recipientPhone);
   const absImagePath = imagePath ? path.resolve(process.cwd(), imagePath) : null;
@@ -443,17 +444,19 @@ export async function sendTenantMessage({
 
     const sentMsg = await mem.sock.sendMessage(targetJid, payload);
     const logId = logResult('sent', null);
-    ingestChatMessage({
-      tenantId,
-      clientId,
-      logId,
-      waMessageId: sentMsg?.key?.id || null,
-      phone: cleanPhone,
-      direction: 'outbound',
-      text,
-      mediaPath: hasImage ? imagePath : null,
-      timestampIso: new Date().toISOString()
-    });
+    if (recordChat) {
+      ingestChatMessage({
+        tenantId,
+        clientId,
+        logId,
+        waMessageId: sentMsg?.key?.id || null,
+        phone: cleanPhone,
+        direction: 'outbound',
+        text,
+        mediaPath: hasImage ? imagePath : null,
+        timestampIso: new Date().toISOString()
+      });
+    }
     return { ok: true, recipientPhone: cleanPhone, hasImage };
   } catch (err) {
     const msg = err?.message || 'Failed to send WhatsApp message';

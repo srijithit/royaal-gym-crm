@@ -12,7 +12,12 @@ process.env.GYM_DB_PATH = TEST_DB_PATH;
 
 const { createApp } = await import('./index.js');
 const { db } = await import('./db.js');
-const { clearBatchProtectionForTest, runTenantDailyReminders, sendBatchReminders } = await import('./scheduler.js');
+const {
+  clearBatchProtectionForTest,
+  runTenantDailyReminders,
+  runTenantGroupReminder,
+  sendBatchReminders
+} = await import('./scheduler.js');
 const {
   aggregateTenantDailyMetrics,
   formatDailyReportMessage,
@@ -1220,5 +1225,211 @@ test('Multi-business presets (gym, tailoring, hotel, salon), workflow_status, ex
   } finally {
     setSessionForTest(tailorTenant.id, null);
     setSessionForTest(hotelTenant.id, null);
+  }
+});
+
+test('Staff & Owner WhatsApp Web reminders: save validation, immediate alert, dedup, opt-in=0 batch alerts, and clean customer chat', async () => {
+  const adminLogin = await req('/api/auth/login', {
+    method: 'POST',
+    body: { email: 'admin@gymsaas.local', password: process.env.ADMIN_PASSWORD || 'Admin@123' }
+  });
+  assert.equal(adminLogin.status, 200);
+  const adminToken = adminLogin.data.token;
+
+  const uniq = Date.now();
+  const { dateStr } = getIstNow();
+
+  const createRes = await req('/api/admin/tenants', {
+    method: 'POST',
+    token: adminToken,
+    body: {
+      businessType: 'tailoring',
+      gymName: 'Velvet Stitch Studio',
+      ownerName: 'Priya',
+      ownerPhone: '9876500111',
+      ownerWhatsappNumber: '9876500112',
+      email: `staff_owner_${uniq}@test.local`,
+      password: 'Password123'
+    }
+  });
+  assert.equal(createRes.status, 201);
+  const tenant = createRes.data.tenant;
+  createdTenantIds.push(tenant.id);
+
+  const ownerLogin = await req('/api/auth/login', {
+    method: 'POST',
+    body: { email: `staff_owner_${uniq}@test.local`, password: 'Password123' }
+  });
+  assert.equal(ownerLogin.status, 200);
+  const ownerToken = ownerLogin.data.token;
+
+  // 1. Validation: notifyStaff=true without any staff phone configured/entered fails cleanly with 400
+  const missingStaffRes = await req('/api/owner/clients', {
+    method: 'POST',
+    token: ownerToken,
+    body: {
+      name: 'Invalid Staff Case',
+      phone: '9876500200',
+      plan: 'Blouse',
+      startDate: dateStr,
+      expiryDate: addDays(dateStr, 2),
+      amount: 900,
+      notifyStaff: true
+    }
+  });
+  assert.equal(missingStaffRes.status, 400);
+  assert.match(missingStaffRes.data.error, /Staff WhatsApp number/i);
+
+  const sentMessages = [];
+  setSessionForTest(tenant.id, {
+    status: 'connected',
+    phone: '919876500999',
+    sock: {
+      onWhatsApp: async (phone) => [{ exists: true, jid: `${phone}@s.whatsapp.net` }],
+      sendMessage: async (jid, payload) => {
+        sentMessages.push({ jid, payload });
+        return { key: { id: `wa_int_${sentMessages.length}` } };
+      }
+    }
+  });
+
+  try {
+    // 2. Create order with optIn=false + notifyStaff=true + notifyOwner=true + sendInternalReminderNow=true
+    const orderRes = await req('/api/owner/clients', {
+      method: 'POST',
+      token: ownerToken,
+      body: {
+        name: 'Divya Bridal',
+        phone: '9876500201',
+        plan: 'Blouse',
+        startDate: dateStr,
+        expiryDate: addDays(dateStr, 2),
+        amount: 1400,
+        paidStatus: 'Pending',
+        workflowStatus: 'Cutting',
+        extraData: { measurements: 'Chest 36, Waist 30' },
+        optIn: false,
+        notifyOwner: true,
+        notifyStaff: true,
+        staffPhone: '9876500333',
+        sendInternalReminderNow: true
+      }
+    });
+    assert.equal(orderRes.status, 201);
+    const orderA = orderRes.data.client;
+    assert.equal(orderA.opt_in, 0);
+    assert.equal(orderA.notify_owner, 1);
+    assert.equal(orderA.notify_staff, 1);
+    assert.equal(orderA.staff_phone, '919876500333');
+    assert.equal(orderRes.data.internalDeliveries.length, 2);
+    assert.ok(orderRes.data.internalDeliveries.every((d) => d.ok === true));
+
+    // Confirm tenant.staff_whatsapp_number was auto-saved from first staffPhone entry
+    const tenantAfter = db.prepare('SELECT * FROM tenants WHERE id = ?').get(tenant.id);
+    assert.equal(tenantAfter.staff_whatsapp_number, '919876500333');
+
+    // Customer was NOT messaged on save, only Staff and Owner were messaged
+    assert.equal(sentMessages.length, 2);
+    assert.ok(sentMessages.some((m) => m.jid === '919876500333@s.whatsapp.net'));
+    assert.ok(sentMessages.some((m) => m.jid === '919876500112@s.whatsapp.net'));
+    assert.ok(!sentMessages.some((m) => m.jid === '919876500201@s.whatsapp.net'));
+
+    // Internal alerts must log to message_logs but stay out of customer 1-on-1 chat_messages
+    const logsAfterSave = db
+      .prepare('SELECT message_type, recipient_phone, status FROM message_logs WHERE tenant_id = ?')
+      .all(tenant.id);
+    assert.ok(logsAfterSave.some((l) => l.message_type === 'staff_reminder' && l.status === 'sent'));
+    assert.ok(logsAfterSave.some((l) => l.message_type === 'owner_reminder' && l.status === 'sent'));
+
+    const chatsAfterSave = db
+      .prepare('SELECT * FROM chat_messages WHERE tenant_id = ? AND client_id = ?')
+      .all(tenant.id, orderA.id);
+    assert.equal(chatsAfterSave.length, 0);
+
+    // 3. Deduplication when staffPhone === owner_whatsapp_number sends 1 combined owner_staff alert
+    sentMessages.length = 0;
+    const dedupRes = await req('/api/owner/clients', {
+      method: 'POST',
+      token: ownerToken,
+      body: {
+        name: 'Same Target Order',
+        phone: '9876500202',
+        plan: 'Shirt',
+        startDate: dateStr,
+        expiryDate: addDays(dateStr, 5),
+        amount: 600,
+        paidStatus: 'Paid',
+        optIn: true,
+        notifyOwner: true,
+        notifyStaff: true,
+        staffPhone: '9876500112',
+        sendInternalReminderNow: true
+      }
+    });
+    assert.equal(dedupRes.status, 201);
+    assert.equal(dedupRes.data.internalDeliveries.length, 1);
+    assert.equal(dedupRes.data.internalDeliveries[0].role, 'owner_staff');
+    assert.equal(sentMessages.length, 1);
+    assert.equal(sentMessages[0].jid, '919876500112@s.whatsapp.net');
+
+    // Update settings custom staff default & disable Order B alerts to isolate Order A (opt_in = 0)
+    const settingsRes = await req('/api/owner/settings', {
+      method: 'PATCH',
+      token: ownerToken,
+      body: { staffWhatsappNumber: '9876500444' }
+    });
+    assert.equal(settingsRes.status, 200);
+    assert.equal(settingsRes.data.tenant.staff_whatsapp_number, '919876500444');
+
+    await req(`/api/owner/clients/${dedupRes.data.client.id}`, {
+      method: 'PATCH',
+      token: ownerToken,
+      body: { optIn: false, notifyOwner: false, notifyStaff: false }
+    });
+
+    // 4. Daily reminder & Group pending reminder still alert Staff/Owner even when opt_in=0
+    sentMessages.length = 0;
+    const dailyOutcome = await runTenantDailyReminders(
+      db.prepare('SELECT * FROM tenants WHERE id = ?').get(tenant.id),
+      { todayStr: dateStr, dedupeToday: false, enforceCooldown: false, delayMinMs: 0, delayMaxMs: 0 }
+    );
+    assert.equal(dailyOutcome.matched, 1);
+    assert.equal(dailyOutcome.sent, 1);
+    assert.equal(sentMessages.length, 2); // 1 staff + 1 owner; customer opt_in=0 skipped
+    assert.ok(!sentMessages.some((m) => m.jid === '919876500201@s.whatsapp.net'));
+    assert.ok(sentMessages.some((m) => m.jid === '919876500333@s.whatsapp.net'));
+    assert.ok(sentMessages.some((m) => m.jid === '919876500112@s.whatsapp.net'));
+
+    sentMessages.length = 0;
+    clearBatchProtectionForTest(tenant.id);
+    const pendingOutcome = await runTenantGroupReminder(
+      db.prepare('SELECT * FROM tenants WHERE id = ?').get(tenant.id),
+      'pending',
+      { enforceCooldown: false, delayMinMs: 0, delayMaxMs: 0 }
+    );
+    assert.equal(pendingOutcome.matched, 1);
+    assert.equal(pendingOutcome.sent, 1);
+    assert.equal(sentMessages.length, 2); // 1 staff + 1 owner; customer opt_in=0 skipped
+    assert.ok(!sentMessages.some((m) => m.jid === '919876500201@s.whatsapp.net'));
+    assert.ok(sentMessages.some((m) => m.jid === '919876500333@s.whatsapp.net'));
+    assert.ok(sentMessages.some((m) => m.jid === '919876500112@s.whatsapp.net'));
+
+    // 5. Manual remind supports per-request notifyOwner / notifyStaff overrides
+    sentMessages.length = 0;
+    const manualRes = await req(`/api/owner/clients/${orderA.id}/remind`, {
+      method: 'POST',
+      token: ownerToken,
+      body: { reason: 'pending', notifyOwner: true, notifyStaff: false }
+    });
+    assert.equal(manualRes.status, 200);
+    assert.equal(manualRes.data.delivery.ok, true);
+    assert.equal(manualRes.data.internalDeliveries.length, 1);
+    assert.equal(manualRes.data.internalDeliveries[0].role, 'owner');
+    assert.equal(sentMessages.length, 2); // Customer + Owner only
+    assert.ok(sentMessages.some((m) => m.jid === '919876500201@s.whatsapp.net'));
+    assert.ok(sentMessages.some((m) => m.jid === '919876500112@s.whatsapp.net'));
+  } finally {
+    clearBatchProtectionForTest(tenant.id);
+    setSessionForTest(tenant.id, null);
   }
 });

@@ -15,6 +15,7 @@ import {
   startTenantSession
 } from './whatsapp.js';
 import {
+  dispatchInternalAlertsForClient,
   getBatchProtectionState,
   pickTemplate,
   runTenantDailyReminders,
@@ -85,6 +86,58 @@ function parseBoolFlag(val) {
   if (val === true || val === 1 || val === 'true' || val === '1' || val === 'on') return 1;
   if (val === false || val === 0 || val === 'false' || val === '0' || val === 'off') return 0;
   return null;
+}
+
+/**
+ * Resolves and validates per-record Staff & Owner WhatsApp alert settings.
+ * Falls back to the shop's configured default staff/owner numbers when omitted.
+ */
+function resolveClientInternalNotifyConfig(body = {}, tenant = null, existing = null) {
+  const rawNotifyOwner = body.notifyOwner !== undefined ? body.notifyOwner : body.notify_owner;
+  const rawNotifyStaff = body.notifyStaff !== undefined ? body.notifyStaff : body.notify_staff;
+  const rawStaffPhone = body.staffPhone !== undefined ? body.staffPhone : body.staff_phone;
+
+  const parsedOwner = parseBoolFlag(rawNotifyOwner);
+  const parsedStaff = parseBoolFlag(rawNotifyStaff);
+
+  const notifyOwnerFlag =
+    parsedOwner === null ? Number(existing?.notify_owner || 0) : parsedOwner;
+  const notifyStaffFlag =
+    parsedStaff === null ? Number(existing?.notify_staff || 0) : parsedStaff;
+
+  const staffPhoneValue =
+    rawStaffPhone !== undefined
+      ? normalizePhone(rawStaffPhone) || null
+      : existing?.staff_phone || null;
+
+  if (
+    notifyOwnerFlag === 1 &&
+    !normalizePhone(tenant?.owner_whatsapp_number || tenant?.owner_phone)
+  ) {
+    return { error: 'Owner WhatsApp or phone number is not configured for this shop.' };
+  }
+
+  const effectiveStaffPhone =
+    staffPhoneValue || normalizePhone(tenant?.staff_whatsapp_number) || null;
+  if (notifyStaffFlag === 1 && !effectiveStaffPhone) {
+    return { error: 'Staff WhatsApp number is required when Remind Staff is enabled.' };
+  }
+
+  return {
+    notifyOwnerFlag,
+    notifyStaffFlag,
+    staffPhoneValue,
+    effectiveStaffPhone
+  };
+}
+
+function syncTenantDefaultStaffPhone(tenant, staffPhoneValue) {
+  if (!tenant || tenant.staff_whatsapp_number || !staffPhoneValue) return tenant;
+  db.prepare('UPDATE tenants SET staff_whatsapp_number = ? WHERE id = ?').run(
+    staffPhoneValue,
+    tenant.id
+  );
+  return db.prepare('SELECT * FROM tenants WHERE id = ?').get(tenant.id);
 }
 
 function optionalLogoUpload(req, res, next) {
@@ -279,6 +332,8 @@ export function createApp() {
         ownerName,
         ownerPhone,
         ownerWhatsappNumber,
+        staffWhatsappNumber,
+        staff_whatsapp_number,
         gymAddress = '',
         email,
         password,
@@ -305,6 +360,7 @@ export function createApp() {
       const cleanEmail = String(email || '').trim().toLowerCase();
       const cleanPhone = normalizePhone(ownerPhone);
       const cleanWaPhone = normalizePhone(ownerWhatsappNumber);
+      const cleanStaffWaPhone = normalizePhone(staffWhatsappNumber ?? staff_whatsapp_number);
       const cleanAddress = String(gymAddress || '').trim();
       const parsedReportEnabled = parseBoolFlag(dailyReportEnabled);
       const reportEnabledFlag = parsedReportEnabled === null ? 1 : parsedReportEnabled;
@@ -359,11 +415,11 @@ export function createApp() {
       try {
         db.prepare(
           `INSERT INTO tenants (
-             id, business_type, gym_name, owner_name, owner_phone, owner_whatsapp_number, gym_address,
-             email, daily_reminder_time, daily_report_enabled, logo_path, message_language,
-             reminder_template, daily_checkin_template, ready_template, expiry_template,
-             pending_template, expired_template, paid_template
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+             id, business_type, gym_name, owner_name, owner_phone, owner_whatsapp_number,
+             staff_whatsapp_number, gym_address, email, daily_reminder_time, daily_report_enabled,
+             logo_path, message_language, reminder_template, daily_checkin_template, ready_template,
+             expiry_template, pending_template, expired_template, paid_template
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         ).run(
           tenantId,
           preset.key,
@@ -371,6 +427,7 @@ export function createApp() {
           ownerName.trim(),
           cleanPhone,
           cleanWaPhone || null,
+          cleanStaffWaPhone || null,
           cleanAddress || null,
           cleanEmail,
           validTime,
@@ -439,6 +496,8 @@ export function createApp() {
         ownerName,
         ownerPhone,
         ownerWhatsappNumber,
+        staffWhatsappNumber,
+        staff_whatsapp_number,
         gymAddress,
         email,
         status,
@@ -493,6 +552,13 @@ export function createApp() {
         ownerWhatsappNumber !== undefined
           ? normalizePhone(ownerWhatsappNumber) || null
           : existing.owner_whatsapp_number;
+
+      const rawAdminStaffWa =
+        staffWhatsappNumber !== undefined ? staffWhatsappNumber : staff_whatsapp_number;
+      const nextStaffWaPhone =
+        rawAdminStaffWa !== undefined
+          ? normalizePhone(rawAdminStaffWa) || null
+          : existing.staff_whatsapp_number;
 
       const nextAddress =
         gymAddress !== undefined ? String(gymAddress || '').trim() || null : existing.gym_address;
@@ -564,7 +630,7 @@ export function createApp() {
         db.prepare(
           `UPDATE tenants
            SET business_type = ?, gym_name = ?, owner_name = ?, owner_phone = ?, owner_whatsapp_number = ?,
-               gym_address = ?, email = ?, status = ?, daily_reminder_time = ?,
+               staff_whatsapp_number = ?, gym_address = ?, email = ?, status = ?, daily_reminder_time = ?,
                daily_reminder_enabled = ?, daily_report_enabled = ?, logo_path = ?,
                message_language = ?, daily_checkin_template = ?, ready_template = ?,
                expiry_template = ?, reminder_template = ?, pending_template = ?,
@@ -576,6 +642,7 @@ export function createApp() {
           nextOwnerName,
           nextOwnerPhone,
           nextWaPhone,
+          nextStaffWaPhone,
           nextAddress,
           nextEmail,
           nextStatus,
@@ -781,7 +848,9 @@ export function createApp() {
       expiredTemplate,
       paidTemplate,
       messageLanguage,
-      customNotifyPhone
+      customNotifyPhone,
+      staffWhatsappNumber,
+      staff_whatsapp_number
     } = req.body || {};
 
     const nextEnabled =
@@ -802,6 +871,13 @@ export function createApp() {
       ownerWhatsappNumber !== undefined
         ? normalizePhone(ownerWhatsappNumber) || null
         : existing.owner_whatsapp_number;
+
+    const rawOwnerStaffWa =
+      staffWhatsappNumber !== undefined ? staffWhatsappNumber : staff_whatsapp_number;
+    const nextStaffWaPhone =
+      rawOwnerStaffWa !== undefined
+        ? normalizePhone(rawOwnerStaffWa) || null
+        : existing.staff_whatsapp_number;
 
     const nextTime =
       dailyReminderTime && /^\d{2}:\d{2}$/.test(dailyReminderTime)
@@ -829,7 +905,7 @@ export function createApp() {
 
     db.prepare(
       `UPDATE tenants
-       SET gym_name = ?, owner_phone = ?, owner_whatsapp_number = ?,
+       SET gym_name = ?, owner_phone = ?, owner_whatsapp_number = ?, staff_whatsapp_number = ?,
            daily_reminder_enabled = ?, daily_reminder_time = ?,
            reminder_days_before = ?, daily_report_enabled = ?,
            reminder_template = ?, daily_checkin_template = ?, ready_template = ?,
@@ -840,6 +916,7 @@ export function createApp() {
       gymName ? String(gymName).trim() : existing.gym_name,
       ownerPhone ? normalizePhone(ownerPhone) : existing.owner_phone,
       nextWaPhone,
+      nextStaffWaPhone,
       nextEnabled,
       nextTime,
       nextDays,
@@ -989,8 +1066,8 @@ export function createApp() {
     res.json({ clients });
   });
 
-  app.post('/api/owner/clients', requireAuth, requireOwner, (req, res) => {
-    const tenant = db.prepare('SELECT * FROM tenants WHERE id = ?').get(req.user.tenant_id);
+  app.post('/api/owner/clients', requireAuth, requireOwner, async (req, res) => {
+    let tenant = db.prepare('SELECT * FROM tenants WHERE id = ?').get(req.user.tenant_id);
     const preset = getBusinessPreset(tenant?.business_type);
     const {
       name,
@@ -1005,12 +1082,20 @@ export function createApp() {
       extraData,
       extra_data,
       optIn = true,
-      notes = ''
+      notes = '',
+      sendInternalReminderNow,
+      sendInternalNow,
+      send_internal_reminder_now
     } = req.body || {};
 
     const cleanPhone = normalizePhone(phone);
     if (!name || !cleanPhone || !startDate || !expiryDate) {
       return res.status(400).json({ error: 'name, phone, startDate, and expiryDate are required' });
+    }
+
+    const notifyCfg = resolveClientInternalNotifyConfig(req.body || {}, tenant, null);
+    if (notifyCfg.error) {
+      return res.status(400).json({ error: notifyCfg.error });
     }
 
     const serviceValue =
@@ -1047,8 +1132,9 @@ export function createApp() {
     db.prepare(
       `INSERT INTO clients (
          id, tenant_id, name, phone, plan, start_date, expiry_date, amount,
-         paid_status, workflow_status, extra_data, opt_in, last_paid_at, notes
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         paid_status, workflow_status, extra_data, opt_in,
+         notify_owner, notify_staff, staff_phone, last_paid_at, notes
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
       id,
       req.user.tenant_id,
@@ -1062,6 +1148,9 @@ export function createApp() {
       resolvedStage,
       extraDataJson,
       optIn ? 1 : 0,
+      notifyCfg.notifyOwnerFlag,
+      notifyCfg.notifyStaffFlag,
+      notifyCfg.staffPhoneValue,
       paidAtIso,
       String(notes || '')
     );
@@ -1076,12 +1165,26 @@ export function createApp() {
       );
     }
 
+    tenant = syncTenantDefaultStaffPhone(tenant, notifyCfg.staffPhoneValue);
     const client = db.prepare('SELECT * FROM clients WHERE id = ?').get(id);
-    res.status(201).json({ client: serializeClient(client) });
+
+    const sendNowFlag = parseBoolFlag(
+      sendInternalReminderNow ?? sendInternalNow ?? send_internal_reminder_now
+    );
+    let internalDeliveries = [];
+    if (sendNowFlag === 1 && (client.notify_owner || client.notify_staff)) {
+      internalDeliveries = await dispatchInternalAlertsForClient({
+        tenant,
+        client,
+        reasonLabel: `New ${preset.recordSingular}`
+      });
+    }
+
+    res.status(201).json({ client: serializeClient(client), internalDeliveries });
   });
 
-  app.patch('/api/owner/clients/:id', requireAuth, requireOwner, (req, res) => {
-    const tenant = db.prepare('SELECT * FROM tenants WHERE id = ?').get(req.user.tenant_id);
+  app.patch('/api/owner/clients/:id', requireAuth, requireOwner, async (req, res) => {
+    let tenant = db.prepare('SELECT * FROM tenants WHERE id = ?').get(req.user.tenant_id);
     const preset = getBusinessPreset(tenant?.business_type);
     const existing = db
       .prepare('SELECT * FROM clients WHERE id = ? AND tenant_id = ?')
@@ -1104,8 +1207,16 @@ export function createApp() {
       extraData,
       extra_data,
       optIn,
-      notes
+      notes,
+      sendInternalReminderNow,
+      sendInternalNow,
+      send_internal_reminder_now
     } = req.body || {};
+
+    const notifyCfg = resolveClientInternalNotifyConfig(req.body || {}, tenant, existing);
+    if (notifyCfg.error) {
+      return res.status(400).json({ error: notifyCfg.error });
+    }
 
     const nextPaidStatus =
       paidStatus === 'Paid' ? 'Paid' : paidStatus === 'Pending' ? 'Pending' : existing.paid_status;
@@ -1146,7 +1257,8 @@ export function createApp() {
       `UPDATE clients
        SET name = ?, phone = ?, plan = ?, start_date = ?, expiry_date = ?,
            amount = ?, paid_status = ?, workflow_status = ?, extra_data = ?,
-           opt_in = ?, last_paid_at = ?, notes = ?
+           opt_in = ?, notify_owner = ?, notify_staff = ?, staff_phone = ?,
+           last_paid_at = ?, notes = ?
        WHERE id = ? AND tenant_id = ?`
     ).run(
       name ? String(name).trim() : existing.name,
@@ -1159,6 +1271,9 @@ export function createApp() {
       nextStage,
       nextExtraJson,
       optIn === undefined ? existing.opt_in : optIn ? 1 : 0,
+      notifyCfg.notifyOwnerFlag,
+      notifyCfg.notifyStaffFlag,
+      notifyCfg.staffPhoneValue,
       nextLastPaidAt,
       notes !== undefined ? String(notes) : existing.notes,
       existing.id,
@@ -1175,8 +1290,22 @@ export function createApp() {
       );
     }
 
+    tenant = syncTenantDefaultStaffPhone(tenant, notifyCfg.staffPhoneValue);
     const updated = db.prepare('SELECT * FROM clients WHERE id = ?').get(existing.id);
-    res.json({ client: serializeClient(updated) });
+
+    const sendNowFlag = parseBoolFlag(
+      sendInternalReminderNow ?? sendInternalNow ?? send_internal_reminder_now
+    );
+    let internalDeliveries = [];
+    if (sendNowFlag === 1 && (updated.notify_owner || updated.notify_staff)) {
+      internalDeliveries = await dispatchInternalAlertsForClient({
+        tenant,
+        client: updated,
+        reasonLabel: `${preset.recordSingular} Updated`
+      });
+    }
+
+    res.json({ client: serializeClient(updated), internalDeliveries });
   });
 
   app.post('/api/owner/clients/:id/workflow', requireAuth, requireOwner, async (req, res) => {
@@ -1198,7 +1327,13 @@ export function createApp() {
       recipientPhone,
       customMessage,
       language,
-      includeImage = true
+      includeImage = true,
+      notifyOwner,
+      notify_owner,
+      notifyStaff,
+      notify_staff,
+      staffPhone,
+      staff_phone
     } = req.body || {};
 
     const requestedStage = workflowStatus ?? workflow_status;
@@ -1229,6 +1364,7 @@ export function createApp() {
 
     let updated = db.prepare('SELECT * FROM clients WHERE id = ?').get(client.id);
     let delivery = null;
+    let internalDeliveries = [];
 
     if (sendWhatsApp) {
       const { dateStr: todayStr } = getIstNow();
@@ -1250,9 +1386,23 @@ export function createApp() {
         db.prepare('UPDATE clients SET last_reminded_date = ? WHERE id = ?').run(todayStr, updated.id);
         updated = db.prepare('SELECT * FROM clients WHERE id = ?').get(client.id);
       }
+
+      const ownerOverride = parseBoolFlag(notifyOwner ?? notify_owner);
+      const staffOverride = parseBoolFlag(notifyStaff ?? notify_staff);
+      const staffPhoneOverride = normalizePhone(staffPhone ?? staff_phone) || null;
+      if ((ownerOverride ?? updated.notify_owner) || (staffOverride ?? updated.notify_staff)) {
+        internalDeliveries = await dispatchInternalAlertsForClient({
+          tenant,
+          client: updated,
+          notifyOwnerOverride: ownerOverride,
+          notifyStaffOverride: staffOverride,
+          staffPhoneOverride,
+          reasonLabel: nextStage ? `Stage: ${nextStage}` : 'Stage Ready'
+        });
+      }
     }
 
-    res.json({ client: serializeClient(updated), delivery });
+    res.json({ client: serializeClient(updated), delivery, internalDeliveries });
   });
 
   app.post('/api/owner/clients/:id/mark-paid', requireAuth, requireOwner, async (req, res) => {
@@ -1410,7 +1560,19 @@ export function createApp() {
     }
 
     const { dateStr: todayStr } = getIstNow();
-    const { recipientPhone, customMessage, includeImage = true, reason, language } = req.body || {};
+    const {
+      recipientPhone,
+      customMessage,
+      includeImage = true,
+      reason,
+      language,
+      notifyOwner,
+      notify_owner,
+      notifyStaff,
+      notify_staff,
+      staffPhone,
+      staff_phone
+    } = req.body || {};
 
     let templateKey = 'expiring';
     let messageType = 'manual_reminder';
@@ -1445,8 +1607,31 @@ export function createApp() {
       db.prepare('UPDATE clients SET last_reminded_date = ? WHERE id = ?').run(todayStr, client.id);
     }
 
+    const ownerOverride = parseBoolFlag(notifyOwner ?? notify_owner);
+    const staffOverride = parseBoolFlag(notifyStaff ?? notify_staff);
+    const staffPhoneOverride = normalizePhone(staffPhone ?? staff_phone) || null;
+    let internalDeliveries = [];
+    if ((ownerOverride ?? client.notify_owner) || (staffOverride ?? client.notify_staff)) {
+      const reasonLabel =
+        templateKey === 'ready_alert'
+          ? 'Ready Alert'
+          : templateKey === 'pending'
+            ? 'Pending Payment'
+            : templateKey === 'expired'
+              ? 'Overdue / Expired'
+              : 'Manual Reminder';
+      internalDeliveries = await dispatchInternalAlertsForClient({
+        tenant,
+        client,
+        notifyOwnerOverride: ownerOverride,
+        notifyStaffOverride: staffOverride,
+        staffPhoneOverride,
+        reasonLabel
+      });
+    }
+
     const updated = db.prepare('SELECT * FROM clients WHERE id = ?').get(client.id);
-    res.json({ client: serializeClient(updated), delivery: outcome });
+    res.json({ client: serializeClient(updated), delivery: outcome, internalDeliveries });
   });
 
   app.get('/api/owner/clients/:id/chat', requireAuth, requireOwner, (req, res) => {

@@ -22,6 +22,7 @@ db.exec(`
     owner_name TEXT NOT NULL,
     owner_phone TEXT NOT NULL,
     owner_whatsapp_number TEXT,
+    staff_whatsapp_number TEXT,
     gym_address TEXT,
     email TEXT NOT NULL UNIQUE,
     status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended')),
@@ -71,6 +72,9 @@ db.exec(`
     workflow_status TEXT,
     extra_data TEXT,
     opt_in INTEGER NOT NULL DEFAULT 1,
+    notify_owner INTEGER NOT NULL DEFAULT 0,
+    notify_staff INTEGER NOT NULL DEFAULT 0,
+    staff_phone TEXT,
     last_reminded_date TEXT,
     last_paid_at TEXT,
     notes TEXT,
@@ -194,6 +198,9 @@ if (!tenantCols.has('pending_template')) {
 if (!tenantCols.has('expired_template')) {
   db.exec('ALTER TABLE tenants ADD COLUMN expired_template TEXT');
 }
+if (!tenantCols.has('staff_whatsapp_number')) {
+  db.exec('ALTER TABLE tenants ADD COLUMN staff_whatsapp_number TEXT');
+}
 
 const clientCols = new Set(db.prepare('PRAGMA table_info(clients)').all().map((c) => c.name));
 if (!clientCols.has('workflow_status')) {
@@ -201,6 +208,15 @@ if (!clientCols.has('workflow_status')) {
 }
 if (!clientCols.has('extra_data')) {
   db.exec('ALTER TABLE clients ADD COLUMN extra_data TEXT');
+}
+if (!clientCols.has('notify_owner')) {
+  db.exec('ALTER TABLE clients ADD COLUMN notify_owner INTEGER NOT NULL DEFAULT 0');
+}
+if (!clientCols.has('notify_staff')) {
+  db.exec('ALTER TABLE clients ADD COLUMN notify_staff INTEGER NOT NULL DEFAULT 0');
+}
+if (!clientCols.has('staff_phone')) {
+  db.exec('ALTER TABLE clients ADD COLUMN staff_phone TEXT');
 }
 
 export function seedDefaults() {

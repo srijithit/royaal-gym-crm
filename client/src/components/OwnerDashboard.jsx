@@ -78,7 +78,7 @@ function initials(name) {
     .join('');
 }
 
-function makeEmptyClientForm(preset) {
+function makeEmptyClientForm(preset, defaultStaffPhone = '') {
   const p = preset || getBusinessPreset('gym');
   const start = todayIso();
   const days = p.ui?.defaultDurationDays ?? 30;
@@ -96,8 +96,31 @@ function makeEmptyClientForm(preset) {
     paidStatus: 'Pending',
     workflowStatus: Array.isArray(p.workflowStatuses) ? p.workflowStatuses[0] : '',
     extraData: extraDefaults,
-    optIn: true
+    optIn: true,
+    notifyOwner: false,
+    notifyStaff: false,
+    staffPhone: defaultStaffPhone || '',
+    sendInternalNow: true
   };
+}
+
+function summarizeInternalDeliveries(deliveries = []) {
+  if (!Array.isArray(deliveries) || deliveries.length === 0) {
+    return { okText: '', failText: '' };
+  }
+  const sent = deliveries.filter((d) => d.ok);
+  const failed = deliveries.filter((d) => !d.ok);
+  const formatRole = (r) =>
+    r === 'owner_staff' ? 'Owner & Staff' : r === 'owner' ? 'Owner' : 'Staff';
+  const okText =
+    sent.length > 0
+      ? `WhatsApp alert sent to ${sent.map((d) => formatRole(d.role)).join(' & ')}.`
+      : '';
+  const failText =
+    failed.length > 0
+      ? `Staff/Owner WhatsApp alert failed: ${failed[0].error || 'Check WhatsApp Web connection'}`
+      : '';
+  return { okText, failText };
 }
 
 function buildSettingsTemplatesForPreset(tenant, preset, language) {
@@ -135,6 +158,7 @@ export default function OwnerDashboard({ user, onLogout }) {
   const [stageFilter, setStageFilter] = useState('all');
   const [showAddClient, setShowAddClient] = useState(false);
   const [editingClient, setEditingClient] = useState(null);
+  const [savingClient, setSavingClient] = useState(false);
   const [clientForm, setClientForm] = useState(() => makeEmptyClientForm(getBusinessPreset('gym')));
 
   const [stageModal, setStageModal] = useState(null);
@@ -179,7 +203,9 @@ export default function OwnerDashboard({ user, onLogout }) {
     customMessage: '',
     language: 'tanglish',
     includeImage: true,
-    reason: 'expiring'
+    reason: 'expiring',
+    notifyOwner: false,
+    notifyStaff: false
   });
   const [sendingOne, setSendingOne] = useState(false);
 
@@ -227,16 +253,23 @@ export default function OwnerDashboard({ user, onLogout }) {
           dailyReportEnabled: ov.tenant.daily_report_enabled !== 0
         });
         setSettingsForm((prev) =>
-          prev || {
-            gymName: ov.tenant.gym_name,
-            ownerPhone: ov.tenant.owner_phone,
-            messageLanguage: lang,
-            dailyReminderEnabled: Boolean(ov.tenant.daily_reminder_enabled),
-            dailyReminderTime: ov.tenant.daily_reminder_time || '06:00',
-            reminderDaysBefore: ov.tenant.reminder_days_before ?? 3,
-            customNotifyPhone: ov.tenant.custom_notify_phone || '',
-            ...buildSettingsTemplatesForPreset(ov.tenant, preset, lang)
-          }
+          prev
+            ? {
+                ...prev,
+                staffWhatsappNumber:
+                  prev.staffWhatsappNumber || ov.tenant.staff_whatsapp_number || ''
+              }
+            : {
+                gymName: ov.tenant.gym_name,
+                ownerPhone: ov.tenant.owner_phone,
+                messageLanguage: lang,
+                dailyReminderEnabled: Boolean(ov.tenant.daily_reminder_enabled),
+                dailyReminderTime: ov.tenant.daily_reminder_time || '06:00',
+                reminderDaysBefore: ov.tenant.reminder_days_before ?? 3,
+                staffWhatsappNumber: ov.tenant.staff_whatsapp_number || '',
+                customNotifyPhone: ov.tenant.custom_notify_phone || '',
+                ...buildSettingsTemplatesForPreset(ov.tenant, preset, lang)
+              }
         );
       }
     } catch (err) {
@@ -337,7 +370,7 @@ export default function OwnerDashboard({ user, onLogout }) {
 
   function openAddClientModal() {
     setEditingClient(null);
-    setClientForm(makeEmptyClientForm(activePreset));
+    setClientForm(makeEmptyClientForm(activePreset, tenant?.staff_whatsapp_number || ''));
     setShowAddClient(true);
   }
 
@@ -358,7 +391,11 @@ export default function OwnerDashboard({ user, onLogout }) {
       paidStatus: client.paid_status,
       workflowStatus: client.workflow_status || (workflowStatuses ? workflowStatuses[0] : ''),
       extraData: { ...parsedExtra, ...extraObj },
-      optIn: Boolean(client.opt_in)
+      optIn: Boolean(client.opt_in),
+      notifyOwner: Boolean(client.notify_owner),
+      notifyStaff: Boolean(client.notify_staff),
+      staffPhone: client.staff_phone || tenant?.staff_whatsapp_number || '',
+      sendInternalNow: false
     });
     setShowAddClient(true);
   }
@@ -367,30 +404,39 @@ export default function OwnerDashboard({ user, onLogout }) {
     e.preventDefault();
     setError('');
     setNotice('');
+    setSavingClient(true);
     try {
       const payload = {
         ...clientForm,
         workflowStatus: workflowStatuses ? clientForm.workflowStatus || workflowStatuses[0] : null,
-        extraData: clientForm.extraData || {}
+        extraData: clientForm.extraData || {},
+        sendInternalReminderNow:
+          Boolean(clientForm.sendInternalNow) &&
+          (Boolean(clientForm.notifyOwner) || Boolean(clientForm.notifyStaff))
       };
+      let res;
+      let baseNotice = '';
       if (editingClient) {
-        await api(`/api/owner/clients/${editingClient.id}`, {
+        res = await api(`/api/owner/clients/${editingClient.id}`, {
           method: 'PATCH',
           body: payload
         });
-        setNotice(
-          `Updated ${clientForm.name} (Daily Reminder: ${clientForm.optIn ? 'ON' : 'OFF'}).`
-        );
+        baseNotice = `Updated ${clientForm.name} (Daily Reminder: ${clientForm.optIn ? 'ON' : 'OFF'}).`;
       } else {
-        await api('/api/owner/clients', { method: 'POST', body: payload });
-        setNotice(`Added ${recordSingular.toLowerCase()} ${clientForm.name}.`);
+        res = await api('/api/owner/clients', { method: 'POST', body: payload });
+        baseNotice = `Added ${recordSingular.toLowerCase()} ${clientForm.name}.`;
       }
+      const { okText, failText } = summarizeInternalDeliveries(res?.internalDeliveries);
+      setNotice([baseNotice, okText].filter(Boolean).join(' '));
+      if (failText) setError(failText);
       setShowAddClient(false);
       setEditingClient(null);
-      setClientForm(makeEmptyClientForm(activePreset));
+      setClientForm(makeEmptyClientForm(activePreset, tenant?.staff_whatsapp_number || ''));
       await loadAll();
     } catch (err) {
       setError(err.message);
+    } finally {
+      setSavingClient(false);
     }
   }
 
@@ -486,13 +532,20 @@ export default function OwnerDashboard({ user, onLogout }) {
         body: stageForm
       });
       if (stageForm.sendWhatsApp) {
+        const { okText, failText } = summarizeInternalDeliveries(res.internalDeliveries);
         if (res.delivery?.ok) {
           setNotice(
-            `Stage updated to ${stageForm.workflowStatus} and WhatsApp alert sent to ${res.delivery.recipientPhone}.`
+            [
+              `Stage updated to ${stageForm.workflowStatus} and WhatsApp alert sent to ${res.delivery.recipientPhone}.`,
+              okText
+            ]
+              .filter(Boolean)
+              .join(' ')
           );
+          if (failText) setError(failText);
           setStageModal(null);
         } else {
-          setError(res.delivery?.error || 'Stage updated, but WhatsApp delivery failed');
+          setError(res.delivery?.error || failText || 'Stage updated, but WhatsApp delivery failed');
         }
       } else {
         setNotice(`Updated ${stageModal.name} stage to ${stageForm.workflowStatus}.`);
@@ -792,7 +845,9 @@ export default function OwnerDashboard({ user, onLogout }) {
       customMessage: formatClientTemplate(client, reason, messageLanguage),
       language: messageLanguage,
       includeImage: true,
-      reason
+      reason,
+      notifyOwner: Boolean(client.notify_owner),
+      notifyStaff: Boolean(client.notify_staff)
     });
   }
 
@@ -876,11 +931,15 @@ export default function OwnerDashboard({ user, onLogout }) {
         method: 'POST',
         body: remindForm
       });
+      const { okText, failText } = summarizeInternalDeliveries(res.internalDeliveries);
       if (res.delivery?.ok) {
-        setNotice(`Sent reminder to ${res.delivery.recipientPhone}.`);
+        setNotice(
+          [`Sent reminder to ${res.delivery.recipientPhone}.`, okText].filter(Boolean).join(' ')
+        );
+        if (failText) setError(failText);
         setRemindModal(null);
       } else {
-        setError(res.delivery?.error || 'Failed to send reminder');
+        setError(res.delivery?.error || failText || 'Failed to send reminder');
       }
       await loadAll();
     } catch (err) {
@@ -1914,6 +1973,16 @@ export default function OwnerDashboard({ user, onLogout }) {
                                       Daily Off
                                     </span>
                                   )}
+                                  {Boolean(c.notify_staff) && (
+                                    <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-sky-50 text-sky-700 shrink-0">
+                                      Staff
+                                    </span>
+                                  )}
+                                  {Boolean(c.notify_owner) && (
+                                    <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-violet-50 text-violet-700 shrink-0">
+                                      Owner
+                                    </span>
+                                  )}
                                 </div>
                                 <span
                                   className={`text-[11px] font-semibold px-2 py-0.5 rounded-full shrink-0 ${
@@ -2066,6 +2135,22 @@ export default function OwnerDashboard({ user, onLogout }) {
                                     >
                                       {c.opt_in ? 'Daily ON' : 'Daily OFF'}
                                     </span>
+                                    {Boolean(c.notify_staff) && (
+                                      <span
+                                        className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-sky-50 text-sky-700"
+                                        title={`Staff alert: ${c.staff_phone || tenant?.staff_whatsapp_number || 'Configured'}`}
+                                      >
+                                        Staff
+                                      </span>
+                                    )}
+                                    {Boolean(c.notify_owner) && (
+                                      <span
+                                        className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-violet-50 text-violet-700"
+                                        title={`Owner alert: ${tenant?.owner_whatsapp_number || tenant?.owner_phone || 'Owner'}`}
+                                      >
+                                        Owner
+                                      </span>
+                                    )}
                                     {c.has_payment_reply && c.paid_status === 'Pending' && (
                                       <button
                                         type="button"
@@ -2440,12 +2525,19 @@ export default function OwnerDashboard({ user, onLogout }) {
                   </div>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                   <Input
                     label="Business / Shop Name"
                     value={settingsForm.gymName}
                     onChange={(v) => setSettingsForm({ ...settingsForm, gymName: v })}
                     required
+                  />
+                  <Input
+                    label="Default Staff WhatsApp (with 91)"
+                    type="tel"
+                    value={settingsForm.staffWhatsappNumber || ''}
+                    onChange={(v) => setSettingsForm({ ...settingsForm, staffWhatsappNumber: v })}
+                    placeholder="e.g. 919876543210"
                   />
                   <Input
                     label="Custom Payment Alert Phone (Optional CC)"
@@ -3497,6 +3589,87 @@ export default function OwnerDashboard({ user, onLogout }) {
                 {clientForm.optIn ? 'ON' : 'OFF'}
               </button>
             </div>
+
+            <div className="rounded-xl bg-slate-50 border border-slate-200 p-3 space-y-2.5">
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <div className="text-xs font-semibold text-slate-900">
+                    Remind Staff &amp; Owner (Internal WhatsApp Alert)
+                  </div>
+                  <div className="text-[11px] text-slate-500">
+                    Send {recordSingular.toLowerCase()} &amp; due reminders to your team via WhatsApp Web.
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <label className="flex items-center justify-between gap-2 rounded-lg bg-white border border-slate-200 px-3 py-2 cursor-pointer">
+                  <div className="min-w-0">
+                    <div className="text-xs font-medium text-slate-800">Remind Staff</div>
+                    <div className="text-[10px] text-slate-500 truncate">
+                      {clientForm.staffPhone || tenant?.staff_whatsapp_number || 'Enter staff number'}
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(clientForm.notifyStaff)}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setClientForm({
+                        ...clientForm,
+                        notifyStaff: next,
+                        staffPhone:
+                          clientForm.staffPhone || tenant?.staff_whatsapp_number || ''
+                      });
+                    }}
+                    className="accent-indigo-600 w-4 h-4 shrink-0"
+                  />
+                </label>
+
+                <label className="flex items-center justify-between gap-2 rounded-lg bg-white border border-slate-200 px-3 py-2 cursor-pointer">
+                  <div className="min-w-0">
+                    <div className="text-xs font-medium text-slate-800">Remind Owner</div>
+                    <div className="text-[10px] font-mono text-slate-500 truncate">
+                      {tenant?.owner_whatsapp_number || tenant?.owner_phone || 'Owner WA'}
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(clientForm.notifyOwner)}
+                    onChange={(e) =>
+                      setClientForm({ ...clientForm, notifyOwner: e.target.checked })
+                    }
+                    className="accent-indigo-600 w-4 h-4 shrink-0"
+                  />
+                </label>
+              </div>
+
+              {clientForm.notifyStaff && (
+                <Input
+                  label="Staff WhatsApp Number (with 91)"
+                  type="tel"
+                  value={clientForm.staffPhone}
+                  onChange={(v) => setClientForm({ ...clientForm, staffPhone: v })}
+                  placeholder="e.g. 919876543210"
+                  required
+                />
+              )}
+
+              {(clientForm.notifyStaff || clientForm.notifyOwner) && (
+                <label className="flex items-center gap-2 text-xs text-slate-700 pt-0.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(clientForm.sendInternalNow)}
+                    onChange={(e) =>
+                      setClientForm({ ...clientForm, sendInternalNow: e.target.checked })
+                    }
+                    className="accent-indigo-600 w-3.5 h-3.5"
+                  />
+                  Send WhatsApp alert to Staff / Owner immediately on save
+                </label>
+              )}
+            </div>
+
             <div className="flex justify-end gap-2 pt-3">
               <button
                 type="button"
@@ -3508,8 +3681,16 @@ export default function OwnerDashboard({ user, onLogout }) {
               >
                 Cancel
               </button>
-              <button type="submit" className="px-4 py-2 text-xs font-medium rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white cursor-pointer">
-                {editingClient ? 'Save Changes' : `Save ${recordSingular}`}
+              <button
+                type="submit"
+                disabled={savingClient}
+                className="px-4 py-2 text-xs font-medium rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white cursor-pointer"
+              >
+                {savingClient
+                  ? 'Saving...'
+                  : editingClient
+                    ? 'Save Changes'
+                    : `Save ${recordSingular}`}
               </button>
             </div>
           </form>
@@ -3869,6 +4050,46 @@ export default function OwnerDashboard({ user, onLogout }) {
                 onChange={(e) => setRemindForm({ ...remindForm, customMessage: e.target.value })}
                 className="w-full px-3.5 py-2 rounded-xl border border-neutral-300 text-sm focus:outline-none focus:border-[#111214]"
               />
+            </div>
+            <div className="rounded-xl bg-slate-50 border border-slate-200 p-2.5 flex flex-wrap items-center gap-4">
+              <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={Boolean(remindForm.notifyStaff)}
+                  onChange={(e) =>
+                    setRemindForm({ ...remindForm, notifyStaff: e.target.checked })
+                  }
+                  disabled={!remindModal.staff_phone && !tenant?.staff_whatsapp_number}
+                  className="accent-indigo-600"
+                />
+                <span>
+                  Also notify Staff
+                  {(remindModal.staff_phone || tenant?.staff_whatsapp_number) && (
+                    <span className="text-[10px] font-mono text-slate-500 ml-1">
+                      ({remindModal.staff_phone || tenant.staff_whatsapp_number})
+                    </span>
+                  )}
+                </span>
+              </label>
+              <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={Boolean(remindForm.notifyOwner)}
+                  onChange={(e) =>
+                    setRemindForm({ ...remindForm, notifyOwner: e.target.checked })
+                  }
+                  disabled={!tenant?.owner_whatsapp_number && !tenant?.owner_phone}
+                  className="accent-indigo-600"
+                />
+                <span>
+                  Also notify Owner
+                  {(tenant?.owner_whatsapp_number || tenant?.owner_phone) && (
+                    <span className="text-[10px] font-mono text-slate-500 ml-1">
+                      ({tenant.owner_whatsapp_number || tenant.owner_phone})
+                    </span>
+                  )}
+                </span>
+              </label>
             </div>
             {headerImageUrl && (
               <label className="flex items-center gap-2 text-xs text-neutral-600 cursor-pointer">

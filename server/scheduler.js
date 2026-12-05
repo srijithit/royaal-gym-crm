@@ -1,11 +1,12 @@
 import cron from 'node-cron';
 import { db } from './db.js';
 import { sendTenantMessage } from './whatsapp.js';
-import { addDays, getIstNow, renderTemplate } from './utils.js';
+import { addDays, getIstNow, normalizePhone, renderTemplate } from './utils.js';
 import {
   buildTemplateVars,
   getBusinessPreset,
   getPresetTemplate,
+  parseExtraData,
   resolveTemplateKey
 } from './businessPresets.js';
 
@@ -89,6 +90,142 @@ export function pickTemplate(tenant, key, language) {
   return getPresetTemplate(tenant?.business_type, resolvedKey, lang);
 }
 
+export function formatInternalStaffOwnerAlert({
+  tenant,
+  client,
+  role = 'staff',
+  reasonLabel = 'Reminder'
+}) {
+  const preset = getBusinessPreset(tenant?.business_type);
+  const extra = parseExtraData(client?.extraData ?? client?.extra_data);
+  const roleHeader =
+    role === 'owner_staff'
+      ? 'OWNER & STAFF REMINDER'
+      : role === 'owner'
+        ? 'OWNER REMINDER'
+        : 'STAFF REMINDER';
+
+  const lines = [
+    `[${tenant?.gym_name || 'Shop'}] ${roleHeader} – ${reasonLabel}`,
+    `${preset.recordSingular}: ${client.name} (${client.phone})`,
+    `${preset.serviceLabel}: ${client.plan}${client.workflow_status ? ` · Stage: ${client.workflow_status}` : ''}`,
+    `${preset.dueDateLabel}: ${client.expiry_date} · Amount: ₹${client.amount} (${client.paid_status})`
+  ];
+
+  const extraParts = [];
+  for (const field of preset.extraFields || []) {
+    const val = extra[field.key];
+    if (val !== undefined && val !== null && String(val).trim() !== '') {
+      extraParts.push(`${field.label}: ${val}`);
+    }
+  }
+  if (extraParts.length > 0) {
+    lines.push(extraParts.join(' · '));
+  }
+  return lines.join('\n');
+}
+
+export async function dispatchInternalAlertsForClient({
+  tenant,
+  client,
+  notifyOwnerOverride = null,
+  notifyStaffOverride = null,
+  staffPhoneOverride = null,
+  reasonLabel = 'Reminder'
+}) {
+  const wantOwner =
+    notifyOwnerOverride !== null ? Boolean(notifyOwnerOverride) : Boolean(client.notify_owner);
+  const wantStaff =
+    notifyStaffOverride !== null ? Boolean(notifyStaffOverride) : Boolean(client.notify_staff);
+
+  if (!wantOwner && !wantStaff) return [];
+
+  const ownerPhone = normalizePhone(tenant?.owner_whatsapp_number || tenant?.owner_phone);
+  const staffPhone = normalizePhone(
+    staffPhoneOverride || client?.staff_phone || tenant?.staff_whatsapp_number
+  );
+
+  const deliveries = [];
+
+  if (wantOwner && wantStaff && ownerPhone && staffPhone && ownerPhone === staffPhone) {
+    const text = formatInternalStaffOwnerAlert({
+      tenant,
+      client,
+      role: 'owner_staff',
+      reasonLabel
+    });
+    const outcome = await sendTenantMessage({
+      tenantId: tenant.id,
+      clientId: null,
+      recipientPhone: ownerPhone,
+      messageType: 'owner_staff_reminder',
+      text,
+      imagePath: null,
+      recordChat: false
+    });
+    deliveries.push({ role: 'owner_staff', target: ownerPhone, ...outcome });
+    return deliveries;
+  }
+
+  if (wantOwner) {
+    if (!ownerPhone) {
+      deliveries.push({
+        role: 'owner',
+        target: '',
+        ok: false,
+        error: 'Owner WhatsApp number is not configured'
+      });
+    } else {
+      const text = formatInternalStaffOwnerAlert({
+        tenant,
+        client,
+        role: 'owner',
+        reasonLabel
+      });
+      const outcome = await sendTenantMessage({
+        tenantId: tenant.id,
+        clientId: null,
+        recipientPhone: ownerPhone,
+        messageType: 'owner_reminder',
+        text,
+        imagePath: null,
+        recordChat: false
+      });
+      deliveries.push({ role: 'owner', target: ownerPhone, ...outcome });
+    }
+  }
+
+  if (wantStaff) {
+    if (!staffPhone) {
+      deliveries.push({
+        role: 'staff',
+        target: '',
+        ok: false,
+        error: 'Staff WhatsApp number is not configured'
+      });
+    } else {
+      const text = formatInternalStaffOwnerAlert({
+        tenant,
+        client,
+        role: 'staff',
+        reasonLabel
+      });
+      const outcome = await sendTenantMessage({
+        tenantId: tenant.id,
+        clientId: null,
+        recipientPhone: staffPhone,
+        messageType: 'staff_reminder',
+        text,
+        imagePath: null,
+        recordChat: false
+      });
+      deliveries.push({ role: 'staff', target: staffPhone, ...outcome });
+    }
+  }
+
+  return deliveries;
+}
+
 export async function sendBatchReminders({
   tenant,
   clients,
@@ -104,18 +241,36 @@ export async function sendBatchReminders({
 
   for (let i = 0; i < clients.length; i++) {
     const client = clients[i];
-    const text = renderTemplate(template, buildTemplateVars(tenant, client));
+    let customerOutcome = null;
 
-    const outcome = await sendTenantMessage({
-      tenantId: tenant.id,
-      clientId: client.id,
-      recipientPhone: client.phone,
-      messageType,
-      text,
-      imagePath: tenant.header_image_path || null
-    });
+    if (client.opt_in !== 0) {
+      const text = renderTemplate(template, buildTemplateVars(tenant, client));
+      customerOutcome = await sendTenantMessage({
+        tenantId: tenant.id,
+        clientId: client.id,
+        recipientPhone: client.phone,
+        messageType,
+        text,
+        imagePath: tenant.header_image_path || null
+      });
+    }
 
-    if (outcome.ok) {
+    const internalOutcomes =
+      client.notify_owner || client.notify_staff
+        ? await dispatchInternalAlertsForClient({
+            tenant,
+            client,
+            reasonLabel: messageType.replace(/_/g, ' ')
+          })
+        : [];
+
+    const anyOk = Boolean(customerOutcome?.ok) || internalOutcomes.some((d) => d.ok);
+    const primaryOutcome = customerOutcome || internalOutcomes[0] || {
+      ok: false,
+      error: 'No recipient enabled'
+    };
+
+    if (anyOk) {
       sent++;
       db.prepare('UPDATE clients SET last_reminded_date = ? WHERE id = ?').run(
         todayStr,
@@ -124,9 +279,16 @@ export async function sendBatchReminders({
     } else {
       failed++;
     }
-    results.push({ clientId: client.id, name: client.name, phone: client.phone, ...outcome });
+    results.push({
+      clientId: client.id,
+      name: client.name,
+      phone: client.phone,
+      ...primaryOutcome,
+      ...(internalOutcomes.length > 0 ? { internalDeliveries: internalOutcomes } : {})
+    });
 
-    const notConnected = outcome.error === 'WhatsApp Web is not connected for this gym';
+    const notConnected =
+      primaryOutcome.error === 'WhatsApp Web is not connected for this gym';
     if (!notConnected && i < clients.length - 1 && delayMaxMs > 0) {
       const jitter =
         delayMinMs + Math.floor(Math.random() * Math.max(0, delayMaxMs - delayMinMs));
@@ -244,7 +406,7 @@ export async function runTenantDailyReminders(
         .prepare(
           `SELECT * FROM clients
            WHERE tenant_id = ?
-             AND opt_in = 1
+             AND (opt_in = 1 OR notify_owner = 1 OR notify_staff = 1)
              AND expiry_date >= ?
              AND (workflow_status IS NULL OR workflow_status NOT IN ('Delivered', 'Checked-Out', 'Completed', 'Cancelled'))
              AND (last_reminded_date IS NULL OR last_reminded_date != ?)`
@@ -254,7 +416,7 @@ export async function runTenantDailyReminders(
         .prepare(
           `SELECT * FROM clients
            WHERE tenant_id = ?
-             AND opt_in = 1
+             AND (opt_in = 1 OR notify_owner = 1 OR notify_staff = 1)
              AND expiry_date >= ?
              AND (workflow_status IS NULL OR workflow_status NOT IN ('Delivered', 'Checked-Out', 'Completed', 'Cancelled'))`
         )
@@ -292,7 +454,7 @@ export async function runTenantGroupReminder(
       .prepare(
         `SELECT * FROM clients
          WHERE tenant_id = ?
-           AND opt_in = 1
+           AND (opt_in = 1 OR notify_owner = 1 OR notify_staff = 1)
            AND paid_status = 'Pending'
            AND (workflow_status IS NULL OR workflow_status != 'Cancelled')`
       )
@@ -304,7 +466,7 @@ export async function runTenantGroupReminder(
       .prepare(
         `SELECT * FROM clients
          WHERE tenant_id = ?
-           AND opt_in = 1
+           AND (opt_in = 1 OR notify_owner = 1 OR notify_staff = 1)
            AND expiry_date >= ?
            AND expiry_date <= ?
            AND (workflow_status IS NULL OR workflow_status NOT IN ('Delivered', 'Checked-Out', 'Completed', 'Cancelled'))`
@@ -317,7 +479,7 @@ export async function runTenantGroupReminder(
       .prepare(
         `SELECT * FROM clients
          WHERE tenant_id = ?
-           AND opt_in = 1
+           AND (opt_in = 1 OR notify_owner = 1 OR notify_staff = 1)
            AND expiry_date < ?
            AND (workflow_status IS NULL OR workflow_status NOT IN ('Delivered', 'Checked-Out', 'Completed', 'Cancelled'))`
       )
