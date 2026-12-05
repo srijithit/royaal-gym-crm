@@ -16,6 +16,7 @@ const {
   clearBatchProtectionForTest,
   runTenantDailyReminders,
   runTenantGroupReminder,
+  runTenantPreDueInternalReminders,
   sendBatchReminders
 } = await import('./scheduler.js');
 const {
@@ -1428,6 +1429,179 @@ test('Staff & Owner WhatsApp Web reminders: save validation, immediate alert, de
     assert.equal(sentMessages.length, 2); // Customer + Owner only
     assert.ok(sentMessages.some((m) => m.jid === '919876500201@s.whatsapp.net'));
     assert.ok(sentMessages.some((m) => m.jid === '919876500112@s.whatsapp.net'));
+  } finally {
+    clearBatchProtectionForTest(tenant.id);
+    setSessionForTest(tenant.id, null);
+  }
+});
+
+test('Pre-delivery 3-day Staff & Owner alert: skips early dates, fires exactly 3 days before Delivery Date with stitching prompt & client details, deduplicates, and resets on reschedule', async () => {
+  const adminLogin = await req('/api/auth/login', {
+    method: 'POST',
+    body: { email: 'admin@gymsaas.local', password: process.env.ADMIN_PASSWORD || 'Admin@123' }
+  });
+  assert.equal(adminLogin.status, 200);
+  const adminToken = adminLogin.data.token;
+
+  const uniq = Date.now();
+  const { dateStr } = getIstNow();
+  const deliveryIn7Days = addDays(dateStr, 7);
+
+  const createRes = await req('/api/admin/tenants', {
+    method: 'POST',
+    token: adminToken,
+    body: {
+      businessType: 'tailoring',
+      gymName: 'Lakshmi Tailoring',
+      ownerName: 'Lakshmi',
+      ownerPhone: '9876599000',
+      ownerWhatsappNumber: '9876599001',
+      email: `predue_${uniq}@test.local`,
+      password: 'Password123'
+    }
+  });
+  assert.equal(createRes.status, 201);
+  const tenant = createRes.data.tenant;
+  createdTenantIds.push(tenant.id);
+
+  const ownerLogin = await req('/api/auth/login', {
+    method: 'POST',
+    body: { email: `predue_${uniq}@test.local`, password: 'Password123' }
+  });
+  assert.equal(ownerLogin.status, 200);
+  const ownerToken = ownerLogin.data.token;
+
+  // Pause customer daily reminders — 3-day team pre-delivery alerts still operate independently
+  await req('/api/owner/settings', {
+    method: 'PATCH',
+    token: ownerToken,
+    body: { dailyReminderEnabled: false, staffWhatsappNumber: '9876599002' }
+  });
+
+  const sentMessages = [];
+  setSessionForTest(tenant.id, {
+    status: 'connected',
+    phone: '919876599999',
+    sock: {
+      onWhatsApp: async (phone) => [{ exists: true, jid: `${phone}@s.whatsapp.net` }],
+      sendMessage: async (jid, payload) => {
+        sentMessages.push({ jid, payload });
+        return { key: { id: `wa_predue_${sentMessages.length}` } };
+      }
+    }
+  });
+
+  try {
+    // 1. Add order due in 7 days with Remind Staff + Remind Owner (default 3 days before delivery)
+    const addRes = await req('/api/owner/clients', {
+      method: 'POST',
+      token: ownerToken,
+      body: {
+        name: 'Meenakshi',
+        phone: '9876599123',
+        plan: 'Chudidar',
+        startDate: dateStr,
+        expiryDate: deliveryIn7Days,
+        amount: 950,
+        paidStatus: 'Pending',
+        workflowStatus: 'Pending',
+        extraData: { measurements: 'Top 38, Pant 36' },
+        optIn: false,
+        notifyOwner: true,
+        notifyStaff: true,
+        internalReminderDays: 3,
+        sendInternalReminderNow: false
+      }
+    });
+    assert.equal(addRes.status, 201);
+    const order = addRes.data.client;
+    assert.equal(order.internal_reminder_days, 3);
+    assert.equal(order.internal_reminded_date, null);
+    assert.equal(sentMessages.length, 0);
+
+    // Also add an already-Ready order due in 2 days — should NOT get a "start stitching" prompt
+    const readyOrderRes = await req('/api/owner/clients', {
+      method: 'POST',
+      token: ownerToken,
+      body: {
+        name: 'Already Ready Client',
+        phone: '9876599124',
+        plan: 'Blouse',
+        startDate: dateStr,
+        expiryDate: addDays(dateStr, 2),
+        amount: 700,
+        workflowStatus: 'Ready',
+        optIn: false,
+        notifyOwner: true,
+        notifyStaff: true,
+        internalReminderDays: 3,
+        sendInternalReminderNow: false
+      }
+    });
+    assert.equal(readyOrderRes.status, 201);
+
+    const tenantRow = db.prepare('SELECT * FROM tenants WHERE id = ?').get(tenant.id);
+
+    // 2. Day 0 (7 days before delivery) and Day 3 (4 days before delivery) -> must NOT fire yet
+    const day0Run = await runTenantPreDueInternalReminders(tenantRow, { todayStr: dateStr });
+    assert.equal(day0Run.matched, 0);
+    assert.equal(sentMessages.length, 0);
+
+    const day4BeforeRun = await runTenantPreDueInternalReminders(tenantRow, {
+      todayStr: addDays(deliveryIn7Days, -4)
+    });
+    assert.equal(day4BeforeRun.matched, 0);
+    assert.equal(sentMessages.length, 0);
+
+    // 3. Exactly 3 days before Delivery Date -> MUST fire to BOTH Staff & Owner with client details + start stitching prompt
+    const threeDaysBeforeDate = addDays(deliveryIn7Days, -3);
+    const day3BeforeRun = await runTenantPreDueInternalReminders(tenantRow, {
+      todayStr: threeDaysBeforeDate
+    });
+    assert.equal(day3BeforeRun.matched, 1);
+    assert.equal(day3BeforeRun.sent, 1);
+    assert.equal(sentMessages.length, 2);
+
+    const ownerMsg = sentMessages.find((m) => m.jid === '919876599001@s.whatsapp.net');
+    const staffMsg = sentMessages.find((m) => m.jid === '919876599002@s.whatsapp.net');
+    assert.ok(ownerMsg && staffMsg);
+
+    for (const msg of [ownerMsg, staffMsg]) {
+      assert.match(msg.payload.text, /Meenakshi/);
+      assert.match(msg.payload.text, /919876599123/);
+      assert.match(msg.payload.text, /Chudidar/);
+      assert.match(msg.payload.text, new RegExp(deliveryIn7Days));
+      assert.match(msg.payload.text, /thuni thaikka start pannunga|start stitching/i);
+      assert.match(msg.payload.text, /3 Days Before Delivery Date/);
+    }
+
+    // 4. Subsequent day (2 days before delivery) -> deduplicated once already sent
+    sentMessages.length = 0;
+    const day2BeforeRun = await runTenantPreDueInternalReminders(tenantRow, {
+      todayStr: addDays(deliveryIn7Days, -2)
+    });
+    assert.equal(day2BeforeRun.matched, 0);
+    assert.equal(sentMessages.length, 0);
+
+    // 5. Rescheduling deliveryDate resets internal_reminded_date, and manual trigger endpoint works
+    const newDeliveryIn2Days = addDays(dateStr, 2);
+    const patchRes = await req(`/api/owner/clients/${order.id}`, {
+      method: 'PATCH',
+      token: ownerToken,
+      body: { expiryDate: newDeliveryIn2Days }
+    });
+    assert.equal(patchRes.status, 200);
+    assert.equal(patchRes.data.client.internal_reminded_date, null);
+
+    sentMessages.length = 0;
+    const manualEndpointRes = await req('/api/owner/reminders/run-internal-now', {
+      method: 'POST',
+      token: ownerToken
+    });
+    assert.equal(manualEndpointRes.status, 200);
+    assert.equal(manualEndpointRes.data.matched, 1);
+    assert.equal(manualEndpointRes.data.sent, 1);
+    assert.equal(sentMessages.length, 2);
   } finally {
     clearBatchProtectionForTest(tenant.id);
     setSessionForTest(tenant.id, null);

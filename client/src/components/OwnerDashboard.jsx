@@ -28,6 +28,7 @@ import {
 import { api } from '../api.js';
 import {
   buildTemplateVars,
+  formatInternalTeamReminderMessage,
   getBusinessPreset,
   getPresetTemplate,
   parseExtraData,
@@ -60,9 +61,10 @@ function formatIstTimestamp(iso) {
 }
 
 function addDaysIso(dateStr, days) {
-  const [y, m, d] = dateStr.split('-').map(Number);
+  if (!dateStr || !/^\d{4}-\d{2}-\d{2}$/.test(String(dateStr))) return '';
+  const [y, m, d] = String(dateStr).split('-').map(Number);
   const dt = new Date(Date.UTC(y, m - 1, d));
-  dt.setUTCDate(dt.getUTCDate() + days);
+  dt.setUTCDate(dt.getUTCDate() + Number(days || 0));
   return dt.toISOString().slice(0, 10);
 }
 
@@ -100,7 +102,8 @@ function makeEmptyClientForm(preset, defaultStaffPhone = '') {
     notifyOwner: false,
     notifyStaff: false,
     staffPhone: defaultStaffPhone || '',
-    sendInternalNow: true
+    internalReminderDays: 3,
+    sendInternalNow: false
   };
 }
 
@@ -193,6 +196,7 @@ export default function OwnerDashboard({ user, onLogout }) {
   const [settingsForm, setSettingsForm] = useState(null);
   const [savingSettings, setSavingSettings] = useState(false);
   const [runningReminder, setRunningReminder] = useState(false);
+  const [runningInternal, setRunningInternal] = useState(false);
   const [sendingGroup, setSendingGroup] = useState('');
   const [cooldowns, setCooldowns] = useState({ pending: 0, expiring: 0, expired: 0, daily: 0 });
   const [activeBatch, setActiveBatch] = useState(false);
@@ -395,6 +399,7 @@ export default function OwnerDashboard({ user, onLogout }) {
       notifyOwner: Boolean(client.notify_owner),
       notifyStaff: Boolean(client.notify_staff),
       staffPhone: client.staff_phone || tenant?.staff_whatsapp_number || '',
+      internalReminderDays: Number(client.internal_reminder_days ?? 3),
       sendInternalNow: false
     });
     setShowAddClient(true);
@@ -408,6 +413,10 @@ export default function OwnerDashboard({ user, onLogout }) {
     try {
       const payload = {
         ...clientForm,
+        internalReminderDays: Math.max(
+          0,
+          Math.min(30, Number(clientForm.internalReminderDays ?? 3))
+        ),
         workflowStatus: workflowStatuses ? clientForm.workflowStatus || workflowStatuses[0] : null,
         extraData: clientForm.extraData || {},
         sendInternalReminderNow:
@@ -738,6 +747,30 @@ export default function OwnerDashboard({ user, onLogout }) {
       await loadAll();
     } finally {
       setRunningReminder(false);
+    }
+  }
+
+  async function handleRunInternalNow() {
+    setError('');
+    setNotice('');
+    setRunningInternal(true);
+    try {
+      const res = await api('/api/owner/reminders/run-internal-now', { method: 'POST' });
+      if (res.matched === 0) {
+        setNotice(`No due Staff / Owner pre-${dueDateLabel.toLowerCase()} reminders pending right now.`);
+      } else if (res.failed > 0 && res.sent === 0) {
+        const firstErr = res.results?.[0]?.deliveries?.[0]?.error || 'Delivery failed';
+        setError(`Team reminders failed (${res.failed}/${res.matched}): ${firstErr}`);
+      } else {
+        setNotice(
+          `Sent pre-${dueDateLabel.toLowerCase()} Staff & Owner reminders: ${res.sent}/${res.matched} completed.`
+        );
+      }
+      await loadAll();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setRunningInternal(false);
     }
   }
 
@@ -1975,12 +2008,12 @@ export default function OwnerDashboard({ user, onLogout }) {
                                   )}
                                   {Boolean(c.notify_staff) && (
                                     <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-sky-50 text-sky-700 shrink-0">
-                                      Staff
+                                      Staff ({c.internal_reminder_days ?? 3}d)
                                     </span>
                                   )}
                                   {Boolean(c.notify_owner) && (
                                     <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-violet-50 text-violet-700 shrink-0">
-                                      Owner
+                                      Owner ({c.internal_reminder_days ?? 3}d)
                                     </span>
                                   )}
                                 </div>
@@ -2138,17 +2171,17 @@ export default function OwnerDashboard({ user, onLogout }) {
                                     {Boolean(c.notify_staff) && (
                                       <span
                                         className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-sky-50 text-sky-700"
-                                        title={`Staff alert: ${c.staff_phone || tenant?.staff_whatsapp_number || 'Configured'}`}
+                                        title={`Staff alert (${c.internal_reminder_days ?? 3}d before ${dueDateLabel}): ${c.staff_phone || tenant?.staff_whatsapp_number || 'Configured'}`}
                                       >
-                                        Staff
+                                        Staff ({c.internal_reminder_days ?? 3}d)
                                       </span>
                                     )}
                                     {Boolean(c.notify_owner) && (
                                       <span
                                         className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-violet-50 text-violet-700"
-                                        title={`Owner alert: ${tenant?.owner_whatsapp_number || tenant?.owner_phone || 'Owner'}`}
+                                        title={`Owner alert (${c.internal_reminder_days ?? 3}d before ${dueDateLabel}): ${tenant?.owner_whatsapp_number || tenant?.owner_phone || 'Owner'}`}
                                       >
-                                        Owner
+                                        Owner ({c.internal_reminder_days ?? 3}d)
                                       </span>
                                     )}
                                     {c.has_payment_reply && c.paid_status === 'Pending' && (
@@ -2233,7 +2266,20 @@ export default function OwnerDashboard({ user, onLogout }) {
                                   </span>
                                 </td>
                                 <td className="px-5 py-3 text-xs font-mono tabular-nums text-neutral-400">
-                                  {c.last_reminded_date || '—'}
+                                  <div>{c.last_reminded_date || '—'}</div>
+                                  {(Boolean(c.notify_owner) || Boolean(c.notify_staff)) && (
+                                    <div className="text-[10px] mt-0.5">
+                                      {c.internal_reminded_date ? (
+                                        <span className="text-emerald-600">
+                                          Team: {c.internal_reminded_date}
+                                        </span>
+                                      ) : (
+                                        <span className="text-indigo-600">
+                                          Team: {addDaysIso(c.expiry_date, -Number(c.internal_reminder_days ?? 3))}
+                                        </span>
+                                      )}
+                                    </div>
+                                  )}
                                 </td>
                                 <td className="px-5 py-3 text-right space-x-1.5 whitespace-nowrap">
                                   <button
@@ -2682,19 +2728,34 @@ export default function OwnerDashboard({ user, onLogout }) {
                 </div>
 
                 <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-neutral-100">
-                  {activePreset.key === 'gym' ? (
+                  <div className="flex flex-wrap items-center gap-2">
+                    {activePreset.key === 'gym' && (
+                      <button
+                        type="button"
+                        onClick={handleRunReminderNow}
+                        disabled={runningReminder}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-neutral-300 text-neutral-700 hover:bg-neutral-50 text-xs font-medium cursor-pointer"
+                      >
+                        <Play className="w-3.5 h-3.5" />
+                        {runningReminder ? 'Running...' : 'Test Reminder Batch Now'}
+                      </button>
+                    )}
                     <button
                       type="button"
-                      onClick={handleRunReminderNow}
-                      disabled={runningReminder}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-neutral-300 text-neutral-700 hover:bg-neutral-50 text-xs font-medium cursor-pointer"
+                      onClick={handleRunInternalNow}
+                      disabled={runningInternal}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-indigo-200 bg-indigo-50/70 text-indigo-700 hover:bg-indigo-100 text-xs font-medium cursor-pointer"
                     >
                       <Play className="w-3.5 h-3.5" />
-                      {runningReminder ? 'Running...' : 'Test Reminder Batch Now'}
+                      {runningInternal
+                        ? 'Sending Team Alerts...'
+                        : `Send Due Staff/Owner Alerts${
+                            overview?.stats?.preDueTeamAlerts
+                              ? ` (${overview.stats.preDueTeamAlerts})`
+                              : ''
+                          }`}
                     </button>
-                  ) : (
-                    <span />
-                  )}
+                  </div>
 
                   <button
                     type="submit"
@@ -3591,83 +3652,192 @@ export default function OwnerDashboard({ user, onLogout }) {
             </div>
 
             <div className="rounded-xl bg-slate-50 border border-slate-200 p-3 space-y-2.5">
-              <div className="flex items-start justify-between gap-2">
-                <div>
-                  <div className="text-xs font-semibold text-slate-900">
-                    Remind Staff &amp; Owner (Internal WhatsApp Alert)
-                  </div>
-                  <div className="text-[11px] text-slate-500">
-                    Send {recordSingular.toLowerCase()} &amp; due reminders to your team via WhatsApp Web.
-                  </div>
-                </div>
-              </div>
+              {(() => {
+                const daysBefore = Math.max(
+                  0,
+                  Math.min(30, Number(clientForm.internalReminderDays ?? 3))
+                );
+                const scheduledDate = addDaysIso(clientForm.expiryDate, -daysBefore);
+                const teamPreview = formatInternalTeamReminderMessage({
+                  tenant: tenant || {
+                    gym_name: 'Your Shop',
+                    business_type: activePreset.key,
+                    message_language: messageLanguage
+                  },
+                  client: {
+                    name: clientForm.name || 'Client Name',
+                    phone: clientForm.phone || '91XXXXXXXXXX',
+                    plan: clientForm.plan,
+                    workflow_status: clientForm.workflowStatus,
+                    expiry_date: clientForm.expiryDate,
+                    amount: clientForm.amount,
+                    paid_status: clientForm.paidStatus,
+                    extra_data: clientForm.extraData,
+                    internal_reminder_days: daysBefore
+                  },
+                  role:
+                    clientForm.notifyOwner && clientForm.notifyStaff
+                      ? 'owner_staff'
+                      : clientForm.notifyOwner
+                        ? 'owner'
+                        : 'staff',
+                  daysLeft: daysBefore
+                });
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                <label className="flex items-center justify-between gap-2 rounded-lg bg-white border border-slate-200 px-3 py-2 cursor-pointer">
-                  <div className="min-w-0">
-                    <div className="text-xs font-medium text-slate-800">Remind Staff</div>
-                    <div className="text-[10px] text-slate-500 truncate">
-                      {clientForm.staffPhone || tenant?.staff_whatsapp_number || 'Enter staff number'}
+                return (
+                  <>
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <div className="text-xs font-semibold text-slate-900">
+                          Remind Staff &amp; Owner (Internal WhatsApp Alert)
+                        </div>
+                        <div className="text-[11px] text-slate-500">
+                          Auto-reminds your team{' '}
+                          <span className="font-semibold text-slate-700">
+                            {daysBefore} day(s) before {dueDateLabel}
+                          </span>
+                          {scheduledDate ? (
+                            <>
+                              {' '}
+                              (on{' '}
+                              <span className="font-mono font-semibold text-indigo-700">
+                                {formatIstDisplayDate(scheduledDate)}
+                              </span>
+                              )
+                            </>
+                          ) : null}
+                          {activePreset.key === 'tailoring' ? ' to start stitching.' : '.'}
+                        </div>
+                      </div>
+                      {(clientForm.notifyStaff || clientForm.notifyOwner) && scheduledDate && (
+                        <span className="text-[10px] font-mono font-semibold px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 shrink-0">
+                          Alert: {formatIstDisplayDate(scheduledDate)}
+                        </span>
+                      )}
                     </div>
-                  </div>
-                  <input
-                    type="checkbox"
-                    checked={Boolean(clientForm.notifyStaff)}
-                    onChange={(e) => {
-                      const next = e.target.checked;
-                      setClientForm({
-                        ...clientForm,
-                        notifyStaff: next,
-                        staffPhone:
-                          clientForm.staffPhone || tenant?.staff_whatsapp_number || ''
-                      });
-                    }}
-                    className="accent-indigo-600 w-4 h-4 shrink-0"
-                  />
-                </label>
 
-                <label className="flex items-center justify-between gap-2 rounded-lg bg-white border border-slate-200 px-3 py-2 cursor-pointer">
-                  <div className="min-w-0">
-                    <div className="text-xs font-medium text-slate-800">Remind Owner</div>
-                    <div className="text-[10px] font-mono text-slate-500 truncate">
-                      {tenant?.owner_whatsapp_number || tenant?.owner_phone || 'Owner WA'}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <label className="flex items-center justify-between gap-2 rounded-lg bg-white border border-slate-200 px-3 py-2 cursor-pointer">
+                        <div className="min-w-0">
+                          <div className="text-xs font-medium text-slate-800">Remind Staff</div>
+                          <div className="text-[10px] text-slate-500 truncate">
+                            {clientForm.staffPhone ||
+                              tenant?.staff_whatsapp_number ||
+                              'Enter staff number'}
+                          </div>
+                        </div>
+                        <input
+                          type="checkbox"
+                          checked={Boolean(clientForm.notifyStaff)}
+                          onChange={(e) => {
+                            const next = e.target.checked;
+                            setClientForm({
+                              ...clientForm,
+                              notifyStaff: next,
+                              staffPhone:
+                                clientForm.staffPhone || tenant?.staff_whatsapp_number || ''
+                            });
+                          }}
+                          className="accent-indigo-600 w-4 h-4 shrink-0"
+                        />
+                      </label>
+
+                      <label className="flex items-center justify-between gap-2 rounded-lg bg-white border border-slate-200 px-3 py-2 cursor-pointer">
+                        <div className="min-w-0">
+                          <div className="text-xs font-medium text-slate-800">Remind Owner</div>
+                          <div className="text-[10px] font-mono text-slate-500 truncate">
+                            {tenant?.owner_whatsapp_number || tenant?.owner_phone || 'Owner WA'}
+                          </div>
+                        </div>
+                        <input
+                          type="checkbox"
+                          checked={Boolean(clientForm.notifyOwner)}
+                          onChange={(e) =>
+                            setClientForm({ ...clientForm, notifyOwner: e.target.checked })
+                          }
+                          className="accent-indigo-600 w-4 h-4 shrink-0"
+                        />
+                      </label>
                     </div>
-                  </div>
-                  <input
-                    type="checkbox"
-                    checked={Boolean(clientForm.notifyOwner)}
-                    onChange={(e) =>
-                      setClientForm({ ...clientForm, notifyOwner: e.target.checked })
-                    }
-                    className="accent-indigo-600 w-4 h-4 shrink-0"
-                  />
-                </label>
-              </div>
 
-              {clientForm.notifyStaff && (
-                <Input
-                  label="Staff WhatsApp Number (with 91)"
-                  type="tel"
-                  value={clientForm.staffPhone}
-                  onChange={(v) => setClientForm({ ...clientForm, staffPhone: v })}
-                  placeholder="e.g. 919876543210"
-                  required
-                />
-              )}
+                    {clientForm.notifyStaff && (
+                      <Input
+                        label="Staff WhatsApp Number (with 91)"
+                        type="tel"
+                        value={clientForm.staffPhone}
+                        onChange={(v) => setClientForm({ ...clientForm, staffPhone: v })}
+                        placeholder="e.g. 919876543210"
+                        required
+                      />
+                    )}
 
-              {(clientForm.notifyStaff || clientForm.notifyOwner) && (
-                <label className="flex items-center gap-2 text-xs text-slate-700 pt-0.5 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={Boolean(clientForm.sendInternalNow)}
-                    onChange={(e) =>
-                      setClientForm({ ...clientForm, sendInternalNow: e.target.checked })
-                    }
-                    className="accent-indigo-600 w-3.5 h-3.5"
-                  />
-                  Send WhatsApp alert to Staff / Owner immediately on save
-                </label>
-              )}
+                    {(clientForm.notifyStaff || clientForm.notifyOwner) && (
+                      <>
+                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-white border border-slate-200 px-3 py-2">
+                          <span className="text-xs font-medium text-slate-700">
+                            Remind Before {dueDateLabel}
+                          </span>
+                          <div className="flex items-center gap-1.5">
+                            {[1, 2, 3, 5, 7].map((d) => (
+                              <button
+                                key={d}
+                                type="button"
+                                onClick={() =>
+                                  setClientForm({ ...clientForm, internalReminderDays: d })
+                                }
+                                className={`px-2 py-0.5 rounded-md text-[11px] font-semibold border cursor-pointer transition ${
+                                  daysBefore === d
+                                    ? 'bg-indigo-600 text-white border-indigo-600'
+                                    : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                                }`}
+                              >
+                                {d}d
+                              </button>
+                            ))}
+                            <input
+                              type="number"
+                              min="0"
+                              max="30"
+                              aria-label={`Days before ${dueDateLabel}`}
+                              value={clientForm.internalReminderDays ?? 3}
+                              onChange={(e) =>
+                                setClientForm({
+                                  ...clientForm,
+                                  internalReminderDays:
+                                    e.target.value === '' ? 0 : Number(e.target.value)
+                                })
+                              }
+                              className="w-12 px-1.5 py-0.5 rounded-md border border-slate-300 text-xs font-mono text-center"
+                            />
+                          </div>
+                        </div>
+
+                        <div className="rounded-lg bg-white border border-slate-200 p-2.5 space-y-1">
+                          <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                            WhatsApp Alert Preview (sent {daysBefore}d before {dueDateLabel})
+                          </div>
+                          <div className="text-[11px] text-slate-700 whitespace-pre-wrap leading-relaxed">
+                            {teamPreview}
+                          </div>
+                        </div>
+
+                        <label className="flex items-center gap-2 text-xs text-slate-700 pt-0.5 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={Boolean(clientForm.sendInternalNow)}
+                            onChange={(e) =>
+                              setClientForm({ ...clientForm, sendInternalNow: e.target.checked })
+                            }
+                            className="accent-indigo-600 w-3.5 h-3.5"
+                          />
+                          Also send WhatsApp alert right now on save (scheduled alert runs{' '}
+                          {daysBefore}d before {dueDateLabel})
+                        </label>
+                      </>
+                    )}
+                  </>
+                );
+              })()}
             </div>
 
             <div className="flex justify-end gap-2 pt-3">

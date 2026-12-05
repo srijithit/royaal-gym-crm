@@ -17,9 +17,11 @@ import {
 import {
   dispatchInternalAlertsForClient,
   getBatchProtectionState,
+  isClientInPreDueInternalWindow,
   pickTemplate,
   runTenantDailyReminders,
   runTenantGroupReminder,
+  runTenantPreDueInternalReminders,
   startDailyScheduler
 } from './scheduler.js';
 import {
@@ -39,7 +41,7 @@ import {
   parseExtraData,
   sanitizeExtraData
 } from './businessPresets.js';
-import { getIstNow, newId, normalizePhone, renderTemplate } from './utils.js';
+import { diffDays, getIstNow, newId, normalizePhone, renderTemplate } from './utils.js';
 
 const UPLOADS_DIR = path.resolve(process.cwd(), 'data', 'uploads');
 fs.mkdirSync(UPLOADS_DIR, { recursive: true });
@@ -96,6 +98,10 @@ function resolveClientInternalNotifyConfig(body = {}, tenant = null, existing = 
   const rawNotifyOwner = body.notifyOwner !== undefined ? body.notifyOwner : body.notify_owner;
   const rawNotifyStaff = body.notifyStaff !== undefined ? body.notifyStaff : body.notify_staff;
   const rawStaffPhone = body.staffPhone !== undefined ? body.staffPhone : body.staff_phone;
+  const rawDays =
+    body.internalReminderDays !== undefined
+      ? body.internalReminderDays
+      : body.internal_reminder_days;
 
   const parsedOwner = parseBoolFlag(rawNotifyOwner);
   const parsedStaff = parseBoolFlag(rawNotifyStaff);
@@ -109,6 +115,13 @@ function resolveClientInternalNotifyConfig(body = {}, tenant = null, existing = 
     rawStaffPhone !== undefined
       ? normalizePhone(rawStaffPhone) || null
       : existing?.staff_phone || null;
+
+  const parsedDays =
+    rawDays !== undefined && rawDays !== null && rawDays !== '' && !Number.isNaN(Number(rawDays))
+      ? Math.max(0, Math.min(30, Math.round(Number(rawDays))))
+      : null;
+  const internalReminderDays =
+    parsedDays !== null ? parsedDays : Number(existing?.internal_reminder_days ?? 3);
 
   if (
     notifyOwnerFlag === 1 &&
@@ -127,7 +140,8 @@ function resolveClientInternalNotifyConfig(body = {}, tenant = null, existing = 
     notifyOwnerFlag,
     notifyStaffFlag,
     staffPhoneValue,
-    effectiveStaffPhone
+    effectiveStaffPhone,
+    internalReminderDays
   };
 }
 
@@ -802,6 +816,9 @@ export function createApp() {
     const active = clients.filter((c) => c.expiry_date >= dateStr).length;
     const expired = clients.filter((c) => c.expiry_date < dateStr).length;
     const pending = clients.filter((c) => c.paid_status === 'Pending').length;
+    const preDueTeamAlerts = clients.filter(
+      (c) => !c.internal_reminded_date && isClientInPreDueInternalWindow(c, dateStr)
+    ).length;
 
     let workflowCounts = null;
     if (Array.isArray(preset.workflowStatuses) && preset.workflowStatuses.length > 0) {
@@ -824,6 +841,7 @@ export function createApp() {
         active,
         expired,
         pending,
+        preDueTeamAlerts,
         workflowCounts
       }
     });
@@ -1133,8 +1151,9 @@ export function createApp() {
       `INSERT INTO clients (
          id, tenant_id, name, phone, plan, start_date, expiry_date, amount,
          paid_status, workflow_status, extra_data, opt_in,
-         notify_owner, notify_staff, staff_phone, last_paid_at, notes
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         notify_owner, notify_staff, staff_phone, internal_reminder_days,
+         last_paid_at, notes
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
       id,
       req.user.tenant_id,
@@ -1151,6 +1170,7 @@ export function createApp() {
       notifyCfg.notifyOwnerFlag,
       notifyCfg.notifyStaffFlag,
       notifyCfg.staffPhoneValue,
+      notifyCfg.internalReminderDays,
       paidAtIso,
       String(notes || '')
     );
@@ -1166,18 +1186,30 @@ export function createApp() {
     }
 
     tenant = syncTenantDefaultStaffPhone(tenant, notifyCfg.staffPhoneValue);
-    const client = db.prepare('SELECT * FROM clients WHERE id = ?').get(id);
+    let client = db.prepare('SELECT * FROM clients WHERE id = ?').get(id);
 
     const sendNowFlag = parseBoolFlag(
       sendInternalReminderNow ?? sendInternalNow ?? send_internal_reminder_now
     );
     let internalDeliveries = [];
     if (sendNowFlag === 1 && (client.notify_owner || client.notify_staff)) {
+      const { dateStr: todayStr } = getIstNow();
       internalDeliveries = await dispatchInternalAlertsForClient({
         tenant,
         client,
-        reasonLabel: `New ${preset.recordSingular}`
+        reasonLabel: `New ${preset.recordSingular}`,
+        daysLeft: diffDays(todayStr, client.expiry_date)
       });
+      if (
+        internalDeliveries.some((d) => d.ok) &&
+        isClientInPreDueInternalWindow(client, todayStr)
+      ) {
+        db.prepare('UPDATE clients SET internal_reminded_date = ? WHERE id = ?').run(
+          todayStr,
+          client.id
+        );
+        client = db.prepare('SELECT * FROM clients WHERE id = ?').get(id);
+      }
     }
 
     res.status(201).json({ client: serializeClient(client), internalDeliveries });
@@ -1253,11 +1285,21 @@ export function createApp() {
       nextExtraJson = jsonString;
     }
 
+    const nextExpiryStr = expiryDate || existing.expiry_date;
+    const resetInternalSent =
+      nextExpiryStr !== existing.expiry_date ||
+      notifyCfg.internalReminderDays !== Number(existing.internal_reminder_days ?? 3) ||
+      (!existing.notify_owner &&
+        !existing.notify_staff &&
+        (notifyCfg.notifyOwnerFlag === 1 || notifyCfg.notifyStaffFlag === 1));
+    const nextInternalRemindedDate = resetInternalSent ? null : existing.internal_reminded_date;
+
     db.prepare(
       `UPDATE clients
        SET name = ?, phone = ?, plan = ?, start_date = ?, expiry_date = ?,
            amount = ?, paid_status = ?, workflow_status = ?, extra_data = ?,
            opt_in = ?, notify_owner = ?, notify_staff = ?, staff_phone = ?,
+           internal_reminder_days = ?, internal_reminded_date = ?,
            last_paid_at = ?, notes = ?
        WHERE id = ? AND tenant_id = ?`
     ).run(
@@ -1265,7 +1307,7 @@ export function createApp() {
       phone ? normalizePhone(phone) : existing.phone,
       plan ? String(plan).trim() : existing.plan,
       startDate || existing.start_date,
-      expiryDate || existing.expiry_date,
+      nextExpiryStr,
       nextAmount,
       nextPaidStatus,
       nextStage,
@@ -1274,6 +1316,8 @@ export function createApp() {
       notifyCfg.notifyOwnerFlag,
       notifyCfg.notifyStaffFlag,
       notifyCfg.staffPhoneValue,
+      notifyCfg.internalReminderDays,
+      nextInternalRemindedDate,
       nextLastPaidAt,
       notes !== undefined ? String(notes) : existing.notes,
       existing.id,
@@ -1291,18 +1335,30 @@ export function createApp() {
     }
 
     tenant = syncTenantDefaultStaffPhone(tenant, notifyCfg.staffPhoneValue);
-    const updated = db.prepare('SELECT * FROM clients WHERE id = ?').get(existing.id);
+    let updated = db.prepare('SELECT * FROM clients WHERE id = ?').get(existing.id);
 
     const sendNowFlag = parseBoolFlag(
       sendInternalReminderNow ?? sendInternalNow ?? send_internal_reminder_now
     );
     let internalDeliveries = [];
     if (sendNowFlag === 1 && (updated.notify_owner || updated.notify_staff)) {
+      const { dateStr: todayStr } = getIstNow();
       internalDeliveries = await dispatchInternalAlertsForClient({
         tenant,
         client: updated,
-        reasonLabel: `${preset.recordSingular} Updated`
+        reasonLabel: `${preset.recordSingular} Updated`,
+        daysLeft: diffDays(todayStr, updated.expiry_date)
       });
+      if (
+        internalDeliveries.some((d) => d.ok) &&
+        isClientInPreDueInternalWindow(updated, todayStr)
+      ) {
+        db.prepare('UPDATE clients SET internal_reminded_date = ? WHERE id = ?').run(
+          todayStr,
+          updated.id
+        );
+        updated = db.prepare('SELECT * FROM clients WHERE id = ?').get(existing.id);
+      }
     }
 
     res.json({ client: serializeClient(updated), internalDeliveries });
@@ -1524,6 +1580,17 @@ export function createApp() {
         error: err.message,
         retryAfterSeconds: err.retryAfterSeconds
       });
+    }
+  });
+
+  app.post('/api/owner/reminders/run-internal-now', requireAuth, requireOwner, async (req, res) => {
+    const tenant = db.prepare('SELECT * FROM tenants WHERE id = ?').get(req.user.tenant_id);
+    const includeAlreadySent = parseBoolFlag(req.body?.includeAlreadySent) === 1;
+    try {
+      const summary = await runTenantPreDueInternalReminders(tenant, { includeAlreadySent });
+      res.json(summary);
+    } catch (err) {
+      res.status(err.status || 500).json({ error: err.message });
     }
   });
 

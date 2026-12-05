@@ -75,6 +75,8 @@ db.exec(`
     notify_owner INTEGER NOT NULL DEFAULT 0,
     notify_staff INTEGER NOT NULL DEFAULT 0,
     staff_phone TEXT,
+    internal_reminder_days INTEGER NOT NULL DEFAULT 3,
+    internal_reminded_date TEXT,
     last_reminded_date TEXT,
     last_paid_at TEXT,
     notes TEXT,
@@ -217,6 +219,12 @@ if (!clientCols.has('notify_staff')) {
 }
 if (!clientCols.has('staff_phone')) {
   db.exec('ALTER TABLE clients ADD COLUMN staff_phone TEXT');
+}
+if (!clientCols.has('internal_reminder_days')) {
+  db.exec('ALTER TABLE clients ADD COLUMN internal_reminder_days INTEGER NOT NULL DEFAULT 3');
+}
+if (!clientCols.has('internal_reminded_date')) {
+  db.exec('ALTER TABLE clients ADD COLUMN internal_reminded_date TEXT');
 }
 
 export function seedDefaults() {

@@ -1,9 +1,10 @@
 import cron from 'node-cron';
 import { db } from './db.js';
 import { sendTenantMessage } from './whatsapp.js';
-import { addDays, getIstNow, normalizePhone, renderTemplate } from './utils.js';
+import { addDays, diffDays, getIstNow, normalizePhone, renderTemplate } from './utils.js';
 import {
   buildTemplateVars,
+  formatInternalTeamReminderMessage,
   getBusinessPreset,
   getPresetTemplate,
   parseExtraData,
@@ -23,6 +24,7 @@ export const GROUP_COOLDOWN_MS = 60000;
 
 const activeTenantBatches = new Set();
 const groupCooldowns = new Map();
+const internalRetryCooldowns = new Map();
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -50,6 +52,7 @@ export function getBatchProtectionState(tenantId) {
 
 export function clearBatchProtectionForTest(tenantId) {
   activeTenantBatches.delete(tenantId);
+  internalRetryCooldowns.delete(tenantId);
   for (const k of ['pending', 'expiring', 'expired', 'daily']) {
     groupCooldowns.delete(`${tenantId}:${k}`);
   }
@@ -94,35 +97,31 @@ export function formatInternalStaffOwnerAlert({
   tenant,
   client,
   role = 'staff',
-  reasonLabel = 'Reminder'
+  reasonLabel = null,
+  daysLeft = null
 }) {
-  const preset = getBusinessPreset(tenant?.business_type);
-  const extra = parseExtraData(client?.extraData ?? client?.extra_data);
-  const roleHeader =
-    role === 'owner_staff'
-      ? 'OWNER & STAFF REMINDER'
-      : role === 'owner'
-        ? 'OWNER REMINDER'
-        : 'STAFF REMINDER';
+  return formatInternalTeamReminderMessage({
+    tenant,
+    client,
+    role,
+    reasonLabel,
+    daysLeft
+  });
+}
 
-  const lines = [
-    `[${tenant?.gym_name || 'Shop'}] ${roleHeader} – ${reasonLabel}`,
-    `${preset.recordSingular}: ${client.name} (${client.phone})`,
-    `${preset.serviceLabel}: ${client.plan}${client.workflow_status ? ` · Stage: ${client.workflow_status}` : ''}`,
-    `${preset.dueDateLabel}: ${client.expiry_date} · Amount: ₹${client.amount} (${client.paid_status})`
-  ];
-
-  const extraParts = [];
-  for (const field of preset.extraFields || []) {
-    const val = extra[field.key];
-    if (val !== undefined && val !== null && String(val).trim() !== '') {
-      extraParts.push(`${field.label}: ${val}`);
-    }
+export function isClientInPreDueInternalWindow(client, todayStr) {
+  if (!client?.expiry_date || (!client.notify_owner && !client.notify_staff)) return false;
+  if (
+    client.workflow_status &&
+    ['Ready', 'Delivered', 'Checked-Out', 'Completed', 'Cancelled'].includes(
+      client.workflow_status
+    )
+  ) {
+    return false;
   }
-  if (extraParts.length > 0) {
-    lines.push(extraParts.join(' · '));
-  }
-  return lines.join('\n');
+  const daysBefore = Math.max(0, Math.min(30, Number(client.internal_reminder_days ?? 3)));
+  const triggerDate = addDays(client.expiry_date, -daysBefore);
+  return todayStr >= triggerDate;
 }
 
 export async function dispatchInternalAlertsForClient({
@@ -131,7 +130,8 @@ export async function dispatchInternalAlertsForClient({
   notifyOwnerOverride = null,
   notifyStaffOverride = null,
   staffPhoneOverride = null,
-  reasonLabel = 'Reminder'
+  reasonLabel = null,
+  daysLeft = null
 }) {
   const wantOwner =
     notifyOwnerOverride !== null ? Boolean(notifyOwnerOverride) : Boolean(client.notify_owner);
@@ -139,6 +139,13 @@ export async function dispatchInternalAlertsForClient({
     notifyStaffOverride !== null ? Boolean(notifyStaffOverride) : Boolean(client.notify_staff);
 
   if (!wantOwner && !wantStaff) return [];
+
+  const effectiveDaysLeft =
+    daysLeft !== null && daysLeft !== undefined
+      ? daysLeft
+      : client?.expiry_date
+        ? diffDays(getIstNow().dateStr, client.expiry_date)
+        : null;
 
   const ownerPhone = normalizePhone(tenant?.owner_whatsapp_number || tenant?.owner_phone);
   const staffPhone = normalizePhone(
@@ -152,7 +159,8 @@ export async function dispatchInternalAlertsForClient({
       tenant,
       client,
       role: 'owner_staff',
-      reasonLabel
+      reasonLabel,
+      daysLeft: effectiveDaysLeft
     });
     const outcome = await sendTenantMessage({
       tenantId: tenant.id,
@@ -180,7 +188,8 @@ export async function dispatchInternalAlertsForClient({
         tenant,
         client,
         role: 'owner',
-        reasonLabel
+        reasonLabel,
+        daysLeft: effectiveDaysLeft
       });
       const outcome = await sendTenantMessage({
         tenantId: tenant.id,
@@ -208,7 +217,8 @@ export async function dispatchInternalAlertsForClient({
         tenant,
         client,
         role: 'staff',
-        reasonLabel
+        reasonLabel,
+        daysLeft: effectiveDaysLeft
       });
       const outcome = await sendTenantMessage({
         tenantId: tenant.id,
@@ -232,6 +242,7 @@ export async function sendBatchReminders({
   template,
   messageType = 'daily_reminder',
   todayStr,
+  dedupeInternal = true,
   delayMinMs = process.env.NODE_ENV === 'test' ? 0 : BATCH_DELAY_MIN_MS,
   delayMaxMs = process.env.NODE_ENV === 'test' ? 0 : BATCH_DELAY_MAX_MS
 }) {
@@ -255,27 +266,45 @@ export async function sendBatchReminders({
       });
     }
 
-    const internalOutcomes =
-      client.notify_owner || client.notify_staff
-        ? await dispatchInternalAlertsForClient({
-            tenant,
-            client,
-            reasonLabel: messageType.replace(/_/g, ' ')
-          })
-        : [];
+    const isDailyBatch = messageType === 'daily_checkin_reminder';
+    const shouldDispatchInternal =
+      (client.notify_owner || client.notify_staff) &&
+      (!isDailyBatch ||
+        (isClientInPreDueInternalWindow(client, todayStr) &&
+          (!dedupeInternal || !client.internal_reminded_date)));
 
-    const anyOk = Boolean(customerOutcome?.ok) || internalOutcomes.some((d) => d.ok);
+    const daysLeft = diffDays(todayStr, client.expiry_date);
+    const internalOutcomes = shouldDispatchInternal
+      ? await dispatchInternalAlertsForClient({
+          tenant,
+          client,
+          reasonLabel: isDailyBatch ? null : messageType.replace(/_/g, ' '),
+          daysLeft
+        })
+      : [];
+
+    const internalOk = internalOutcomes.some((d) => d.ok);
+    const anyOk = Boolean(customerOutcome?.ok) || internalOk;
     const primaryOutcome = customerOutcome || internalOutcomes[0] || {
       ok: false,
       error: 'No recipient enabled'
     };
 
-    if (anyOk) {
-      sent++;
-      db.prepare('UPDATE clients SET last_reminded_date = ? WHERE id = ?').run(
+    if (internalOk) {
+      db.prepare('UPDATE clients SET internal_reminded_date = ? WHERE id = ?').run(
         todayStr,
         client.id
       );
+    }
+
+    if (anyOk) {
+      sent++;
+      if (customerOutcome?.ok) {
+        db.prepare('UPDATE clients SET last_reminded_date = ? WHERE id = ?').run(
+          todayStr,
+          client.id
+        );
+      }
     } else {
       failed++;
     }
@@ -335,6 +364,7 @@ async function executeGuardedBatch({
   template,
   messageType,
   todayStr,
+  dedupeInternal = true,
   enforceCooldown = true,
   allowBackground = true,
   delayMinMs,
@@ -366,6 +396,7 @@ async function executeGuardedBatch({
       template,
       messageType,
       todayStr,
+      dedupeInternal,
       delayMinMs,
       delayMaxMs
     }).finally(() => {
@@ -401,7 +432,7 @@ export async function runTenantDailyReminders(
   const ist = getIstNow();
   const effectiveToday = todayStr || ist.dateStr;
 
-  const clients = dedupeToday
+  const rawClients = dedupeToday
     ? db
         .prepare(
           `SELECT * FROM clients
@@ -422,6 +453,14 @@ export async function runTenantDailyReminders(
         )
         .all(tenant.id, effectiveToday);
 
+  const clients = rawClients.filter((c) => {
+    if (c.opt_in === 1) return true;
+    return (
+      isClientInPreDueInternalWindow(c, effectiveToday) &&
+      (!dedupeToday || !c.internal_reminded_date)
+    );
+  });
+
   const template = pickTemplate(tenant, 'daily_checkin', tenant.message_language);
 
   return executeGuardedBatch({
@@ -431,10 +470,91 @@ export async function runTenantDailyReminders(
     template,
     messageType: 'daily_checkin_reminder',
     todayStr: effectiveToday,
+    dedupeInternal: dedupeToday,
     enforceCooldown,
     delayMinMs,
     delayMaxMs
   });
+}
+
+/**
+ * Automatically alerts Staff and/or Owner N days before Due/Delivery Date (default 3 days).
+ * Runs independently of customer daily opt-in so Tailoring/Service shops get timely work prompts.
+ */
+export async function runTenantPreDueInternalReminders(
+  tenant,
+  {
+    todayStr = null,
+    includeAlreadySent = false,
+    delayMinMs = process.env.NODE_ENV === 'test' ? 0 : BATCH_DELAY_MIN_MS,
+    delayMaxMs = process.env.NODE_ENV === 'test' ? 0 : BATCH_DELAY_MAX_MS
+  } = {}
+) {
+  const ist = getIstNow();
+  const effectiveToday = todayStr || ist.dateStr;
+
+  const candidates = db
+    .prepare(
+      `SELECT * FROM clients
+       WHERE tenant_id = ?
+         AND (notify_owner = 1 OR notify_staff = 1)
+         AND (workflow_status IS NULL OR workflow_status NOT IN ('Ready', 'Delivered', 'Checked-Out', 'Completed', 'Cancelled'))`
+    )
+    .all(tenant.id);
+
+  const dueClients = candidates.filter((c) => {
+    if (!includeAlreadySent && c.internal_reminded_date) return false;
+    return isClientInPreDueInternalWindow(c, effectiveToday);
+  });
+
+  let sent = 0;
+  let failed = 0;
+  const results = [];
+
+  for (let i = 0; i < dueClients.length; i++) {
+    const client = dueClients[i];
+    const daysLeft = diffDays(effectiveToday, client.expiry_date);
+    const deliveries = await dispatchInternalAlertsForClient({
+      tenant,
+      client,
+      reasonLabel: null,
+      daysLeft
+    });
+    const anyOk = deliveries.some((d) => d.ok);
+    if (anyOk) {
+      sent++;
+      db.prepare('UPDATE clients SET internal_reminded_date = ? WHERE id = ?').run(
+        effectiveToday,
+        client.id
+      );
+    } else {
+      failed++;
+    }
+    results.push({
+      clientId: client.id,
+      name: client.name,
+      phone: client.phone,
+      daysLeft,
+      deliveries
+    });
+    const notConnected = deliveries.some(
+      (d) => d.error === 'WhatsApp Web is not connected for this gym'
+    );
+    if (!notConnected && i < dueClients.length - 1 && delayMaxMs > 0) {
+      const jitter =
+        delayMinMs + Math.floor(Math.random() * Math.max(0, delayMaxMs - delayMinMs));
+      await sleep(jitter);
+    }
+  }
+
+  return {
+    tenantId: tenant.id,
+    todayStr: effectiveToday,
+    matched: dueClients.length,
+    sent,
+    failed,
+    results
+  };
 }
 
 export async function runTenantGroupReminder(
@@ -530,6 +650,25 @@ export function startDailyScheduler() {
         await runTenantDailyReminders(tenant, { todayStr: dateStr });
       } catch (err) {
         console.error(`[scheduler] Failed reminder run for tenant ${tenant.id}:`, err);
+      }
+    }
+
+    // Run 3-day pre-delivery Staff & Owner reminders automatically once the shop's daily time is reached
+    const activeTenants = db.prepare("SELECT * FROM tenants WHERE status = 'active'").all();
+    for (const tenant of activeTenants) {
+      const triggerAfter = tenant.daily_reminder_time || '06:00';
+      if (timeStr < triggerAfter) continue;
+      if (activeTenantBatches.has(tenant.id)) continue;
+      const retryAt = internalRetryCooldowns.get(tenant.id) || 0;
+      if (Date.now() < retryAt) continue;
+
+      try {
+        const summary = await runTenantPreDueInternalReminders(tenant, { todayStr: dateStr });
+        if (summary.matched > 0 && summary.sent === 0 && summary.failed > 0) {
+          internalRetryCooldowns.set(tenant.id, Date.now() + 15 * 60 * 1000);
+        }
+      } catch (err) {
+        console.error(`[scheduler] Failed pre-due team alert for tenant ${tenant.id}:`, err);
       }
     }
   });

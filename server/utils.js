@@ -44,6 +44,16 @@ export function addDays(dateStr, days) {
   return dt.toISOString().slice(0, 10);
 }
 
+export function diffDays(fromDateStr, toDateStr) {
+  if (!fromDateStr || !toDateStr) return null;
+  const [fy, fm, fd] = String(fromDateStr).split('-').map(Number);
+  const [ty, tm, td] = String(toDateStr).split('-').map(Number);
+  if (!fy || !fm || !fd || !ty || !tm || !td) return null;
+  const fromUtc = Date.UTC(fy, fm - 1, fd);
+  const toUtc = Date.UTC(ty, tm - 1, td);
+  return Math.round((toUtc - fromUtc) / 86400000);
+}
+
 import { renderPresetTemplate } from './businessPresets.js';
 
 export function renderTemplate(template, vars) {

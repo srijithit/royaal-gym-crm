@@ -533,3 +533,106 @@ export function renderPresetTemplate(template, vars = {}) {
     return cur !== undefined && cur !== null ? String(cur) : '';
   });
 }
+
+/**
+ * Formats the internal WhatsApp reminder sent to Staff and/or Owner
+ * (both for scheduled pre-delivery alerts like 3 days prior and immediate alerts).
+ */
+export function formatInternalTeamReminderMessage({
+  tenant,
+  client = {},
+  role = 'staff',
+  reasonLabel = null,
+  daysLeft = null
+}) {
+  const preset = getBusinessPreset(tenant?.business_type);
+  const lang = tenant?.message_language === 'english' ? 'english' : 'tanglish';
+  const shopName = tenant?.gym_name || tenant?.gymName || 'Your Shop';
+  const extra = parseExtraData(client?.extraData ?? client?.extra_data);
+
+  const clientName = client?.name || 'Customer';
+  const clientPhone = client?.phone || '';
+  const dueDate = client?.expiry_date || client?.expiryDate || '';
+  const serviceName = client?.plan || preset.serviceOptions?.[0] || 'Order';
+  const stage = client?.workflow_status || client?.workflowStatus || '';
+  const amount = client?.amount ?? 0;
+  const paidStatus = client?.paid_status || client?.paidStatus || 'Pending';
+  const daysBefore = Math.max(
+    0,
+    Number(client?.internal_reminder_days ?? client?.internalReminderDays ?? 3)
+  );
+
+  const roleHeader =
+    role === 'owner_staff'
+      ? 'OWNER & STAFF REMINDER'
+      : role === 'owner'
+        ? 'OWNER REMINDER'
+        : 'STAFF REMINDER';
+
+  const effectiveDays = daysLeft !== null && daysLeft !== undefined ? Number(daysLeft) : daysBefore;
+  let headingSuffix = reasonLabel;
+  if (!headingSuffix) {
+    if (effectiveDays === 0) headingSuffix = `${preset.dueDateLabel} Today`;
+    else if (effectiveDays === 1) headingSuffix = `1 Day Before ${preset.dueDateLabel}`;
+    else if (effectiveDays > 1) headingSuffix = `${effectiveDays} Days Before ${preset.dueDateLabel}`;
+    else headingSuffix = `${preset.dueDateLabel} Overdue`;
+  }
+
+  let timingTanglish = `innum ${effectiveDays} naal-la (${dueDate})`;
+  let timingEnglish = `in ${effectiveDays} days (${dueDate})`;
+  if (effectiveDays === 0) {
+    timingTanglish = `inniku (${dueDate})`;
+    timingEnglish = `today (${dueDate})`;
+  } else if (effectiveDays === 1) {
+    timingTanglish = `naalaikku (${dueDate})`;
+    timingEnglish = `tomorrow (${dueDate})`;
+  } else if (effectiveDays < 0) {
+    timingTanglish = `${Math.abs(effectiveDays)} naal overdue (${dueDate})`;
+    timingEnglish = `overdue by ${Math.abs(effectiveDays)} day(s) (${dueDate})`;
+  }
+
+  let actionLine = '';
+  if (preset.key === 'tailoring') {
+    actionLine =
+      lang === 'english'
+        ? `You added this client — ${preset.dueDateLabel} is ${timingEnglish}. Please start stitching their ${serviceName} now!`
+        : `Indha client-a neenga add pannirukkeenga — ${preset.dueDateLabel} ${timingTanglish}. Avangalukku thuni thaikka start pannunga! (Please start stitching now!)`;
+  } else if (preset.key === 'hotel') {
+    actionLine =
+      lang === 'english'
+        ? `You added this guest booking — ${preset.dueDateLabel} is ${timingEnglish}. Please prepare room & check-out details!`
+        : `Indha booking-a neenga add pannirukkeenga — ${preset.dueDateLabel} ${timingTanglish}. Room / check-out prep start pannunga!`;
+  } else if (preset.key === 'salon') {
+    actionLine =
+      lang === 'english'
+        ? `You added this appointment — ${preset.dueDateLabel} is ${timingEnglish}. Please prepare stylist & slot now!`
+        : `Indha appointment-a neenga add pannirukkeenga — ${preset.dueDateLabel} ${timingTanglish}. Slot preparation start pannunga!`;
+  } else {
+    actionLine =
+      lang === 'english'
+        ? `You added this ${preset.recordSingular.toLowerCase()} — ${preset.dueDateLabel} is ${timingEnglish}. Please start work / follow-up now!`
+        : `Indha ${preset.recordSingular.toLowerCase()}-a neenga add pannirukkeenga — ${preset.dueDateLabel} ${timingTanglish}. Work / follow-up start pannunga!`;
+  }
+
+  const lines = [
+    `[${shopName}] ${roleHeader} – ${headingSuffix}`,
+    actionLine,
+    '',
+    `Client Name: ${clientName}`,
+    `Client Phone: ${clientPhone || 'N/A'}`,
+    `${preset.serviceLabel}: ${serviceName}${stage ? ` · Stage: ${stage}` : ''}`,
+    `${preset.dueDateLabel}: ${dueDate} · Amount: ₹${amount} (${paidStatus})`
+  ];
+
+  const extraParts = [];
+  for (const field of preset.extraFields || []) {
+    const val = extra[field.key];
+    if (val !== undefined && val !== null && String(val).trim() !== '') {
+      extraParts.push(`${field.label}: ${val}`);
+    }
+  }
+  if (extraParts.length > 0) {
+    lines.push(extraParts.join(' · '));
+  }
+  return lines.join('\n');
+}
