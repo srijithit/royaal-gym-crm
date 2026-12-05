@@ -1634,3 +1634,33 @@ test('Pre-delivery 3-day Staff & Owner alert: skips early dates, fires exactly 3
     setSessionForTest(tenant.id, null);
   }
 });
+
+test('Phone contact normalization and vCard (.vcf) contact parsing', async () => {
+  const { normalizePickedPhone, parseVCardContacts } = await import('../client/src/contactPicker.js');
+
+  assert.equal(normalizePickedPhone('+91 98765-43210'), '919876543210');
+  assert.equal(normalizePickedPhone('09876543210'), '919876543210');
+  assert.equal(normalizePickedPhone('98765 43210'), '919876543210');
+  assert.equal(normalizePickedPhone('00919876543210'), '919876543210');
+
+  const sampleVcf = [
+    'BEGIN:VCARD',
+    'VERSION:3.0',
+    'FN:Divya Stitch Client',
+    'TEL;TYPE=CELL:+91 98400 11223',
+    'TEL;TYPE=HOME:09840099887',
+    'END:VCARD',
+    'BEGIN:VCARD',
+    'VERSION:2.1',
+    'N;CHARSET=UTF-8:Kumari;Anitha;;;',
+    'TEL;CELL:9876501234',
+    'END:VCARD'
+  ].join('\r\n');
+
+  const contacts = parseVCardContacts(sampleVcf);
+  assert.equal(contacts.length, 2);
+  assert.equal(contacts[0].name, 'Divya Stitch Client');
+  assert.deepEqual(contacts[0].phones, ['919840011223', '919840099887']);
+  assert.equal(contacts[1].name, 'Anitha Kumari');
+  assert.equal(contacts[1].phone, '919876501234');
+});

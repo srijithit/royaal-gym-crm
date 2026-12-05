@@ -23,9 +23,16 @@ import {
   BarChart3,
   Eye,
   AlertCircle,
-  MessageCircle
+  MessageCircle,
+  BookUser,
+  Upload
 } from 'lucide-react';
 import { api } from '../api.js';
+import {
+  isContactPickerSupported,
+  parseVCardContacts,
+  pickDeviceContact
+} from '../contactPicker.js';
 import {
   buildTemplateVars,
   formatClientDelayCheckMessage,
@@ -172,6 +179,13 @@ export default function OwnerDashboard({ user, onLogout }) {
   const [editingClient, setEditingClient] = useState(null);
   const [savingClient, setSavingClient] = useState(false);
   const [clientForm, setClientForm] = useState(() => makeEmptyClientForm(getBusinessPreset('gym')));
+  const [contactStatus, setContactStatus] = useState('');
+  const [pickedAltPhones, setPickedAltPhones] = useState([]);
+  const [vcfContacts, setVcfContacts] = useState([]);
+  const [vcfSearch, setVcfSearch] = useState('');
+  const [pickingTarget, setPickingTarget] = useState('client');
+  const vcfInputRef = useRef(null);
+  const contactPickerReady = isContactPickerSupported();
 
   const [stageModal, setStageModal] = useState(null);
   const [stageForm, setStageForm] = useState({
@@ -382,14 +396,94 @@ export default function OwnerDashboard({ user, onLogout }) {
   const uiCfg = activePreset.ui || {};
   const reportLabels = activePreset.dailyReportLabels || {};
 
+  function resetContactPickerState() {
+    setContactStatus('');
+    setPickedAltPhones([]);
+    setVcfContacts([]);
+    setVcfSearch('');
+  }
+
+  function applyPickedContact(contact, target = 'client') {
+    if (!contact) return;
+    if (target === 'staff') {
+      setClientForm((prev) => ({
+        ...prev,
+        staffPhone: contact.phone || prev.staffPhone
+      }));
+      setContactStatus(
+        contact.phone
+          ? `Picked staff contact: ${contact.name || contact.phone}`
+          : 'Selected contact had no phone number.'
+      );
+      return;
+    }
+    setClientForm((prev) => ({
+      ...prev,
+      name: contact.name || prev.name,
+      phone: contact.phone || prev.phone
+    }));
+    setPickedAltPhones(contact.phones || []);
+    setContactStatus(
+      contact.phone
+        ? `Filled from contacts: ${contact.name || ''} (${contact.phone})`
+        : 'Selected contact had no phone number.'
+    );
+  }
+
+  async function handlePickPhoneContact(target = 'client') {
+    setContactStatus('');
+    setPickingTarget(target);
+    if (!contactPickerReady) {
+      setContactStatus(
+        'Direct Phone Contact Picker works in Android Chrome (HTTPS). Tap "Import .vcf" to select a contact file exported/shared from your phone.'
+      );
+      return;
+    }
+    try {
+      const res = await pickDeviceContact();
+      if (res?.cancelled) return;
+      applyPickedContact(res, target);
+    } catch (err) {
+      setContactStatus(
+        `Could not read phone contacts (${err?.message || 'error'}). You can use "Import .vcf" instead.`
+      );
+    }
+  }
+
+  async function handleVcfFileSelected(e) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = parseVCardContacts(text);
+      if (parsed.length === 0) {
+        setContactStatus('No valid contacts found in that .vcf file.');
+        return;
+      }
+      if (parsed.length === 1) {
+        applyPickedContact(parsed[0], pickingTarget);
+        setVcfContacts([]);
+        return;
+      }
+      setVcfContacts(parsed);
+      setVcfSearch('');
+      setContactStatus(`Loaded ${parsed.length} contacts from ${file.name}. Tap one to fill.`);
+    } catch (err) {
+      setContactStatus(`Failed to read contact file: ${err?.message || 'invalid file'}`);
+    }
+  }
+
   function openAddClientModal() {
     setEditingClient(null);
+    resetContactPickerState();
     setClientForm(makeEmptyClientForm(activePreset, tenant?.staff_whatsapp_number || ''));
     setShowAddClient(true);
   }
 
   function openEditClientModal(client) {
     setEditingClient(client);
+    resetContactPickerState();
     const parsedExtra = parseExtraData(client.extraData ?? client.extra_data);
     const extraObj = {};
     for (const f of extraFields) {
@@ -3583,6 +3677,104 @@ export default function OwnerDashboard({ user, onLogout }) {
           }}
         >
           <form onSubmit={handleSaveClient} className="space-y-3">
+            <input
+              ref={vcfInputRef}
+              type="file"
+              accept=".vcf,text/vcard"
+              onChange={handleVcfFileSelected}
+              className="hidden"
+            />
+            <div className="rounded-xl bg-emerald-50/70 border border-emerald-200 p-2.5 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-emerald-950">
+                    Add from Phone Contacts
+                  </div>
+                  <div className="text-[11px] text-emerald-800/80">
+                    {contactPickerReady
+                      ? 'Pick name & number directly from your mobile contacts.'
+                      : 'Pick via Android Chrome or import a .vcf contact file from your phone.'}
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => handlePickPhoneContact('client')}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold cursor-pointer transition"
+                  >
+                    <BookUser className="w-3.5 h-3.5" />
+                    Pick Contact
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPickingTarget('client');
+                      vcfInputRef.current?.click();
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-emerald-300 bg-white hover:bg-emerald-100 text-emerald-900 text-xs font-medium cursor-pointer transition"
+                  >
+                    <Upload className="w-3 h-3" />
+                    .vcf
+                  </button>
+                </div>
+              </div>
+
+              {contactStatus && (
+                <div className="text-[11px] text-emerald-900 bg-white/80 border border-emerald-200 rounded-lg px-2.5 py-1.5">
+                  {contactStatus}
+                </div>
+              )}
+
+              {vcfContacts.length > 0 && (
+                <div className="bg-white border border-emerald-200 rounded-lg p-2 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <input
+                      type="text"
+                      value={vcfSearch}
+                      onChange={(e) => setVcfSearch(e.target.value)}
+                      placeholder="Search loaded contacts..."
+                      className="flex-1 px-2.5 py-1 rounded-md border border-neutral-300 text-xs focus:outline-none focus:border-emerald-600"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setVcfContacts([])}
+                      className="text-[11px] text-neutral-500 hover:text-neutral-800 px-1.5 cursor-pointer"
+                    >
+                      Close
+                    </button>
+                  </div>
+                  <div className="max-h-36 overflow-y-auto divide-y divide-neutral-100">
+                    {vcfContacts
+                      .filter((ct) => {
+                        const q = vcfSearch.trim().toLowerCase();
+                        if (!q) return true;
+                        return (
+                          ct.name.toLowerCase().includes(q) ||
+                          (ct.phone && ct.phone.includes(q))
+                        );
+                      })
+                      .slice(0, 40)
+                      .map((ct, idx) => (
+                        <button
+                          key={`${ct.phone}-${idx}`}
+                          type="button"
+                          onClick={() => {
+                            applyPickedContact(ct, pickingTarget);
+                            setVcfContacts([]);
+                          }}
+                          className="w-full text-left px-2 py-1.5 hover:bg-emerald-50 flex items-center justify-between gap-2 text-xs cursor-pointer"
+                        >
+                          <span className="font-medium text-neutral-900 truncate">{ct.name}</span>
+                          <span className="font-mono text-[11px] text-neutral-500 shrink-0">
+                            {ct.phone || 'No number'}
+                          </span>
+                        </button>
+                      ))}
+                  </div>
+                </div>
+              )}
+            </div>
+
             <Input
               label={`${recordSingular} / Customer Name`}
               value={clientForm.name}
@@ -3597,6 +3789,25 @@ export default function OwnerDashboard({ user, onLogout }) {
               placeholder="e.g. 919876543210"
               required
             />
+            {pickedAltPhones.length > 1 && (
+              <div className="flex flex-wrap items-center gap-1.5 -mt-1.5">
+                <span className="text-[10px] text-neutral-500">Contact numbers:</span>
+                {pickedAltPhones.map((ph) => (
+                  <button
+                    key={ph}
+                    type="button"
+                    onClick={() => setClientForm({ ...clientForm, phone: ph })}
+                    className={`text-[11px] font-mono px-2 py-0.5 rounded-full border cursor-pointer ${
+                      clientForm.phone === ph
+                        ? 'bg-emerald-600 text-white border-emerald-600'
+                        : 'bg-white text-neutral-700 border-neutral-300 hover:bg-neutral-50'
+                    }`}
+                  >
+                    {ph}
+                  </button>
+                ))}
+              </div>
+            )}
             <div className="grid grid-cols-2 gap-3">
               <div>
                 <label className="block text-xs font-medium text-neutral-700 mb-1">
@@ -3856,14 +4067,31 @@ export default function OwnerDashboard({ user, onLogout }) {
                     </div>
 
                     {clientForm.notifyStaff && (
-                      <Input
-                        label="Staff WhatsApp Number (with 91)"
-                        type="tel"
-                        value={clientForm.staffPhone}
-                        onChange={(v) => setClientForm({ ...clientForm, staffPhone: v })}
-                        placeholder="e.g. 919876543210"
-                        required
-                      />
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <label className="block text-xs font-medium text-neutral-700">
+                            Staff WhatsApp Number (with 91)
+                          </label>
+                          <button
+                            type="button"
+                            onClick={() => handlePickPhoneContact('staff')}
+                            className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-700 hover:underline cursor-pointer"
+                          >
+                            <BookUser className="w-3 h-3" />
+                            From Contacts
+                          </button>
+                        </div>
+                        <input
+                          type="tel"
+                          value={clientForm.staffPhone}
+                          onChange={(e) =>
+                            setClientForm({ ...clientForm, staffPhone: e.target.value })
+                          }
+                          placeholder="e.g. 919876543210"
+                          required
+                          className="w-full px-3.5 py-2 rounded-xl bg-white border border-neutral-300 text-sm text-[#111214] placeholder:text-neutral-400 focus:outline-none focus:border-[#111214] focus:ring-2 focus:ring-neutral-900/10"
+                        />
+                      </div>
                     )}
 
                     {(clientForm.notifyStaff || clientForm.notifyOwner) && (
